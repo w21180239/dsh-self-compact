@@ -131,6 +131,17 @@ test('the gate denies below the floor, passes above, and honours enabled', () =>
   assert.equal(evaluate({ used: 900_000, window: 1_000_000, pct: 0.9 }, t, false, 'en').reason, 'disabled');
 });
 
+test('a user-requested compaction bypasses the floor, but not the enabled switch', () => {
+  const t = thresholds(90_000, 1_000_000, CFG);
+  const low = { used: 120_000, window: 1_000_000, pct: 0.12 };
+  assert.deepEqual(evaluate(low, t, true, 'en', true), { ok: true });
+  assert.equal(evaluate(low, t, false, 'en', true).reason, 'disabled');
+  const denied = evaluate(low, t, true, 'en');
+  assert.equal(denied.reason, 'below-floor');
+  assert.match(denied.detail, /user_requested: true/);
+  assert.match(evaluate(low, t, true, 'zh').detail, /user_requested: true/);
+});
+
 test('the exact measurement outranks the stale sample, and the sample is the fallback', () => {
   const meter = { contextPressure: () => ({ pressureTokens: 303_035, contextWindow: 1_000_000 }), measure: () => ({ totalTokens: 34_120 }) };
   assert.equal(measure(meter, {}).used, 34_120);
@@ -324,6 +335,36 @@ test('a call below the floor is denied and schedules nothing', async () => {
   await settle();
   assert.equal(agent.followups.length, 0);
   assert.equal(readLog(dir).at(-1).result, 'denied:below-floor');
+});
+
+test('a call below the floor goes through when the user asked for it', async () => {
+  const dir = tmp('user-asked');
+  let calls = 0;
+  const host = fakeHost({
+    used: 90_000,
+    compact: async () => {
+      calls += 1;
+      host.used = 40_000;
+      return { shadowedTokenCount: 50_000 };
+    },
+  });
+  apply(host.ctx, { ...FAST, dataDir: dir });
+  assert.match(host.tool().description, /user_requested/);
+  const agent = fakeAgent({ id: 'user-asked', events: [userEvent('帮我压一下上下文')] });
+  const reply = await host.tool().execute({
+    node: 'user asked',
+    next_step: 'answer the user',
+    user_requested: true,
+  }, execOf(agent));
+  assert.match(reply, /compact_now: scheduled at 9%/);
+  const queuedLine = readLog(dir).at(-1);
+  assert.equal(queuedLine.result, 'queued');
+  assert.equal(queuedLine.userRequested, true);
+  agent.status = 'idle';
+  host.listener('agent/status')({ status: 'idle', agent });
+  await settle();
+  assert.equal(calls, 1);
+  assert.equal(agent.followups.length, 1);
 });
 
 test('the baseline is the first non-zero early reading, not step 1 alone', async () => {

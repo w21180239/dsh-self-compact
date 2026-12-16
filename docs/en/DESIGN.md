@@ -94,10 +94,12 @@ node   = C(nodeCalls  = 10)
 work   = C(workCalls  = 8)
 urgent = min(urgentK = 350k, 0.8 * window)
 each tier: capped at urgent, then raised to P + MIN_GAIN (25k)
-accept = used >= floor
+accept = user_requested or used >= floor
 ```
 
 With the default P (90k) the floor is 145k, 14.5% of a 1M window. `MIN_GAIN` keeps every tier above the post-compact size, so a compaction always frees at least 25k, and the urgent cap keeps a small window from pushing a tier past 80%. Claude's original used a 10% floor because a compaction there costs real money at about $15/M input; 0.1.x denied below a fixed 30%. The formula replaces the percentage with a floor that moves with the learned P and the price ratios.
+
+`user_requested: true` skips the floor alone. The model is told to set it only when the user's latest message explicitly asked to compact, so the cost argument does not overrule the person; `enabled: false` still denies, and ACP hosts have no prompt to confirm a below-floor request, so the call is accepted outright. `queued` records carry `userRequested: true`. A floor denial names the flag, so a request the model first refused is one call away from going through.
 
 `used` is the prompt size the *next* request would carry, which is not the same thing the meter hands out for free. `tokenMeter.contextPressure()` returns the last provider sample; nothing but a request reports usage, so it cannot observe a compaction and keeps answering the pre-compact size until the model replies again. `tokenMeter.measure(session).totalTokens` replays the durable tail and reprices the current surface, so it sees the shadowed region disappear. The gate prefers it and keeps the sample as the fallback (a meter without `measure`, a throwing call, or a zero result). Without this, the first live TUI compaction logged `30.3% -> 30.4%` after dropping 235,938 tokens, and a second `compact_now` in that window would have been accepted against a context that was already 3% full.
 
@@ -171,7 +173,7 @@ Handoff filenames are `ISO-time-with-dashes` + a slug of `node` (lowercase, `[a-
 | Reply | Meaning |
 |---|---|
 | `scheduled at N% (M tokens)` + handoff path | accepted; the turn should end with one line |
-| `denied: context is N% … below the break-even floor` | gate refused; nothing was written |
+| `denied: context is N% … below the break-even floor` | gate refused; nothing was written (the reply names `user_requested: true`) |
 | `denied: missing required field(s) …` | the model must re-call with a complete handoff |
 | `denied: the handoff file could not be written …` | filesystem failure; nothing was scheduled |
 | `denied: only the main session compacts …` | called from a subagent |

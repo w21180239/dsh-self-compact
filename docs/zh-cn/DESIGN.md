@@ -89,10 +89,12 @@ node   = C(nodeCalls  = 10)
 work   = C(workCalls  = 8)
 urgent = min(urgentK = 350k, 0.8 * 窗口)
 每一档：封顶到 urgent，再抬到 P + MIN_GAIN（25k）
-通过条件 = used >= floor
+通过条件 = user_requested 或 used >= floor
 ```
 
 默认 P（90k）下，floor 是 145k，占 1M 窗口的 14.5%。`MIN_GAIN` 让每一档都高于压缩后的大小，所以一次压缩至少释放 25k；urgent 的封顶让小窗口里没有任何一档越过 80%。Claude 版用 10% 下限，是因为那边一次压缩在约 $15/M 输入价下是真花钱；0.1.x 在固定 30% 以下拒绝。公式把百分比换成随学到的 P 和价格比移动的下限。
+
+`user_requested: true` 只跳过 floor。模型被告知只在用户最新消息明确要求压缩时才填，所以成本账不推翻用户本人；`enabled: false` 仍会拒；ACP 宿主对低于下限的请求没有可确认的弹窗，调用直接放行。`queued` 记录带 `userRequested: true`。下限拒绝的文案会点出这个字段，模型第一次被拒的请求再补一次带字段的调用就能通过。
 
 `used` 是**下一次请求**会带的 prompt 量，它和计量器免费给的那个数不是一回事。`tokenMeter.contextPressure()` 返回的是最后一次 provider 采样；只有请求会上报 usage，所以它看不见压缩，模型下一次回话之前一直报压缩前的体积。`tokenMeter.measure(session).totalTokens` 重放持久尾部并重算当前 surface，因此能看到被遮蔽的那段消失。门槛优先用它，采样只作兜底（计量器没有 `measure`、调用抛错、或结果为 0）。没有这一层，TUI 首次真实压缩在丢掉 235,938 token 后记成了 `30.3% -> 30.4%`，而在那个窗口里第二次 `compact_now` 会被放行，尽管上下文其实只剩 3%。
 
@@ -164,7 +166,7 @@ urgent = min(urgentK = 350k, 0.8 * 窗口)
 | 回执 | 含义 |
 |---|---|
 | `scheduled at N% (M tokens)` + 交接路径 | 已接受，本轮该收尾 |
-| `denied: context is N% … below the break-even floor` | 门槛拒绝，什么都没写 |
+| `denied: context is N% … below the break-even floor` | 门槛拒绝，什么都没写（回执会点出 `user_requested: true`） |
 | `denied: missing required field(s) …` | 需补齐交接再调 |
 | `denied: the handoff file could not be written …` | 文件系统故障，没排期 |
 | `denied: only the main session compacts …` | 从子代理里调用 |

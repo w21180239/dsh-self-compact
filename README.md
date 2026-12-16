@@ -22,6 +22,7 @@ trigger: the model's own judgement, a node flag, the turn-end self-check, or the
 model calls compact_now(handoff)
         │
         ├─ gate: context below the break-even floor → denied, with the current size and the floor
+        │        unless the user asked for compaction (user_requested: true skips the floor)
         │
         ├─ handoff written to ~/.dsh/self-compact/handoff/<time>-<node>.md
         ├─ request queued, tool returns "scheduled", the turn ends with one line
@@ -120,6 +121,8 @@ Subagents are denied and get no triggers; headless, SDK and ACP sessions get no 
 
 A call missing a required field is denied and the field is named.
 
+**User-requested compaction.** `user_requested: true` is not part of the handoff. The model sets it only when your latest message explicitly asked to compact; the call then skips the floor (the `enabled` switch still denies), so a manual request compacts at any context size. ACP hosts have no prompt to confirm a below-floor request, so the call goes straight through. `queued` records carry `userRequested: true`.
+
 Rendered as Markdown, the handoff is the durable record the model can re-read. The plugin adds to it: the session's original request (the first real user message, 1,500 characters, read from the append-only log so it survives any number of compactions) and your last 5 messages. The continuation prompt repeats `next`, `standing_orders`, `pending`, `decisions` and `artifacts` verbatim (items capped at 400 characters; 24 / 12 / 16 items respectively, with a "… N more in the handoff file" line) so they do not depend on how the summarizer paraphrased anything. `done` / `drop` / `lessons` stay in the file only — repeating stale conclusions as current state costs more than it recovers. The continuation also points at `session_search` / `session_event_search` for exact pre-compaction strings.
 
 **Language rules.** The chat language and the output conventions (code, commits, outgoing text) are the first thing a compaction tends to lose. The value comes from the `language` field, else the previous compaction's, else the language detected from your last 5 messages. It leads the handoff file, opens the continuation, and repeats on the first 3 real user prompts after a compaction. If the first answer afterwards is in the other language, `lang-drift` is logged.
@@ -138,7 +141,7 @@ The tiers are `C(N)` at call counts you can set, each capped at the urgent tier 
 
 | Tier | Rule | Meaning |
 |---|---|---|
-| floor | `C(floorCalls = 20)` (or `floorPct × window` if larger) | below it `compact_now` is denied |
+| floor | `C(floorCalls = 20)` (or `floorPct × window` if larger) | below it `compact_now` is denied, unless `user_requested: true` |
 | node | `C(nodeCalls = 10)` | any clean node; nudges start |
 | work | `C(workCalls = 8)` | the turn-end self-check after a block of work |
 | urgent | `min(urgentK = 350k, 0.8 × window)` | compact at the next safe step |
@@ -257,7 +260,7 @@ then restart. Nothing else is touched; delete `~/.dsh/self-compact/` to drop the
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
 ```
 
-The 36 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs): the break-even tiers and P learning, the gate, handoff rendering, language rules, the queue → compaction → continuation path, user takeover, the checkpoint false positive, `null` results, retry limits, nudges, node detection and the turn-end self-check, stale requests, the skill working set, subagents, post-compaction accounting, and the reread rate.
+The 40 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs): the break-even tiers and P learning, the gate (including the `user_requested` bypass), handoff rendering, language rules, the queue → compaction → continuation path, user takeover, the checkpoint false positive, `null` results, retry limits, nudges, node detection and the turn-end self-check, stale requests, the skill working set, subagents, post-compaction accounting, and the reread rate.
 
 A live check of the 0.1 line on an isolated `DSH_HOME` + headless profile produced:
 

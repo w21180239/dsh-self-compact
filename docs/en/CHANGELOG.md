@@ -2,6 +2,17 @@
 
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.3] — 2026-12-17
+
+### Added
+
+- `user_requested` (boolean) on `compact_now`: set only when the user's latest message
+  explicitly asked to compact. The call skips the break-even floor (`enabled: false` still
+  denies), so a manual request compacts at any context size without a confirmation prompt.
+  `queued` records carry `userRequested: true`, and the floor denial names the flag.
+- Tests for the bypass, its refusal when disabled, and a below-floor request that compacts
+  at idle.
+
 ## [0.2.2] — 2026-11-19
 
 ### Fixed

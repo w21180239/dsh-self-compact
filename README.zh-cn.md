@@ -22,6 +22,7 @@ MIT OR Apache-2.0
 模型调用 compact_now(handoff)
         │
         ├─ 门槛：上下文低于回本下限 → 拒绝，回执带当前大小和下限
+        │        用户要求压缩时除外（user_requested: true 跳过下限）
         │
         ├─ 交接写入 ~/.dsh/self-compact/handoff/<时间>-<节点>.md
         ├─ 请求入队，工具返回 scheduled，本轮用一句话收尾
@@ -118,6 +119,8 @@ dsh --profile <名字> --dump-config | Select-String self-compact
 
 缺必填字段会被拒绝，并点名缺哪个。
 
+**用户要求的压缩。** `user_requested: true` 不属于交接内容：只有你最新的消息明确要求压缩时模型才填，填了这个调用就跳过下限（`enabled` 仍然会拒），所以手动要求在多大的上下文都能压。ACP 宿主对低于下限的请求没有确认弹窗，调用直接通过。`queued` 记录带 `userRequested: true`。
+
 交接渲染成 Markdown 落盘，是模型可回读的持久记录。插件还会补上两样：会话的原始需求（第一条真实用户消息，1,500 字符，从只追加的日志里读，所以压缩多少次都在）和你最近 5 条消息。续跑提示逐字重复 `next` / `standing_orders` / `pending` / `decisions` / `artifacts`（单条 400 字截断，分别 24 / 12 / 16 条封顶，超出写"… 还有 N 条在交接文件里"），不依赖摘要器怎么转述。`done` / `drop` / `lessons` 只落文件——把旧结论当现状复述，比丢掉更糟。续跑提示还会指向 `session_search` / `session_event_search`，需要压缩前的原文时可以去查。
 
 **语言约定。** 对话语言和输出约定（代码、commit、对外文字）是压缩最容易丢的东西。取值顺序：`language` 字段，其次上一次压缩的值，最后是从你最近 5 条消息检测出的语言。它放在交接文件的第一节、续跑提示的第一行，并在压缩后的前 3 条真实用户输入上重复一次。压缩后第一个回答若用了另一种语言，会记一条 `lang-drift`。
@@ -136,7 +139,7 @@ dsh --profile <名字> --dump-config | Select-String self-compact
 
 | 档位 | 规则 | 含义 |
 |---|---|---|
-| floor | `C(floorCalls = 20)`（若 `floorPct × 窗口` 更大则取它） | 低于它 `compact_now` 被拒 |
+| floor | `C(floorCalls = 20)`（若 `floorPct × 窗口` 更大则取它） | 低于它 `compact_now` 被拒，`user_requested: true` 除外 |
 | node | `C(nodeCalls = 10)` | 任何干净节点；开始提醒 |
 | work | `C(workCalls = 8)` | 一块工作之后的轮末自检 |
 | urgent | `min(urgentK = 350k, 0.8 × 窗口)` | 下一个安全步骤就压 |
@@ -255,7 +258,7 @@ dsh plugin --profile <名字> remove dsh-self-compact
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
 ```
 
-36 项离线测试驱动真实插件入口（`tests/loader.mjs` 把两个宿主包换成桩），覆盖回本档位与 P 的学习、门槛、交接渲染、语言约定、排队→压缩→续跑、用户抢话、检查点误判、`null` 结果、重试上限、提醒、节点识别与轮末自检、过期请求、skill 工作集、子代理、压缩后计量、回读率。
+40 项离线测试驱动真实插件入口（`tests/loader.mjs` 把两个宿主包换成桩），覆盖回本档位与 P 的学习、门槛（含 `user_requested` 绕过）、交接渲染、语言约定、排队→压缩→续跑、用户抢话、检查点误判、`null` 结果、重试上限、提醒、节点识别与轮末自检、过期请求、skill 工作集、子代理、压缩后计量、回读率。
 
 0.1 版在隔离 `DSH_HOME` + headless profile 上的真机实测：
 

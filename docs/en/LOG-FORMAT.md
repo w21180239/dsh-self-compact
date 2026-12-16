@@ -8,7 +8,7 @@ Every record carries `ts` (ISO 8601) and `session` (session id). Records about a
 
 | `result` | Written when | Extra fields |
 |---|---|---|
-| `queued` | the gate accepted the call and the handoff was written | `pct`, `file` (absolute handoff path), `langSource` |
+| `queued` | the gate accepted the call and the handoff was written | `pct`, `file` (absolute handoff path), `langSource`; `userRequested: true` when the call carried `user_requested: true` (the floor was skipped) |
 | `done` | compaction returned a result | `beforePct`, `afterPct`, `dropped` (`result.shadowedTokenCount`), `durationMs`, `langSource`, optional `skills` |
 | `p-sample` | the post-compact size was measured after a compaction | `pSample` (tokens the next request carries), `p` (the project estimate after folding it in) |
 | `continued` | the continuation prompt was submitted | — |
@@ -46,6 +46,7 @@ Every record carries `ts` (ISO 8601) and `session` (session id). Records about a
 ## Reading the numbers
 
 - **Whether the tiers fit.** `p` converges to your real post-compact size; the tiers in the tool description follow it from the next process start. Many `denied:below-floor` lines mean the model calls too early; frequent `self-check:declined` with the same reason names what keeps blocking.
+- **Manual compactions.** `queued` with `userRequested: true` came from a user's explicit request and skipped the floor; those calls are expected below it and say nothing about the tiers.
 - **Whether the triggers work.** `node-nudge` and `self-check` without any `queued` means the model sees the prompts and declines; read the `reason`s.
 - **Whether the summary loses too much.** `rereads / calls` across several `reread-rate` lines: above ~1/3 the summary is losing what the model needs, the stated trigger for taking over `summarize()` (`docs/en/DESIGN.md` §2). Near zero the continuation is enough.
 - **Whether the skill set is sized right.** Repeated `skill-ref-miss` for one skill raises its miss rate and makes it hot by default; repeated `skill-ref-reread` means inlining did not help for that file.
