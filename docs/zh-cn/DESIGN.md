@@ -73,7 +73,7 @@ agent/status idle ─► 有排队请求：compactNow() → 日志 → 学习 P 
 8. **WAIT 或结论不清之后**，再涨 10k token 才重新问；出错后，下一个安静时刻就可以再问。大小回落到线以下会清掉该线的状态，宿主自动压缩和 `/compact` 也由此覆盖。
 9. **安静压缩不提交任何东西。** 只有 `compact_now` 会自动续接，而且入队后若有真实用户消息就不续。
 10. **过期规则。** `compact_now` 之后又调用超过 3 次其他工具，请求被丢弃，并在下一步告知模型。
-11. **子代理和非交互会话。** `origin === 'subagent'` 或 `delegationDepth > 0` 会被拒绝。headless、SDK、ACP 宿主没有提问和提醒行。
+11. **子代理和非交互会话。** `origin === 'subagent'` 或 `delegationDepth > 0` 会被拒绝。headless、SDK 宿主没有提问和提醒行。ACP 宿主两样都有，不论驱动它的是人还是程序：`dsh-acp` 要等 agent、它的维护任务和随后唤醒的回合都结束才答复 prompt（`AcpSession.settleAfterQuiescence`），所以压缩和续接都算在同一个 prompt 里。例外是需要重试的压缩：prompt 会在重试等待期间得到答复，续接在那之后才跑。
 
 ## 4. 三条线
 

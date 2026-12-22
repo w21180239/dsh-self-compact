@@ -39,11 +39,11 @@ compact_now(handoff) ► 写交接文件 ► 回合结束 ► compactNow() ► �
 
 **长回合里**，上下文每再涨 5%（以宿主自己的压缩上限为基数）就重复一次提醒，时机由模型判断。低于 P + 35k 时 `compact_now` 会被拒绝，你自己要求压缩时除外。
 
-子代理会被拒绝，也没有任何提示行。headless、SDK、ACP 会话有 `compact_now`，但没有私下提问和提醒行：在那里结束回合可能就结束了整次运行。
+子代理会被拒绝，也没有任何提示行。headless、SDK 会话有 `compact_now`，但没有私下提问和提醒行：在那里结束回合可能就结束了整次运行。ACP 会话（`dsh-acp-app`：Orca、编辑器、自动化客户端）两样都有。ACP 桥要等压缩和续接的工作都做完才答复 prompt，所以收到答复就断开的客户端也不会丢工作。
 
 ## 要求
 
-- DeepSeek Harness `>=0.2.2-rc.1`（0.3.0 在 `0.2.2-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4` 上实测）。
+- DeepSeek Harness `>=0.2.2-rc.1`（0.3.0 在 `0.2.2-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4` 上实测；0.3.1 在 `0.3.0-rc.4` 上实测）。
 - 路由模型必须报告 `contextWindow`，否则门槛没有可度量的分母。
 - 离线测试需要 Node 22+。
 
@@ -118,7 +118,7 @@ dsh --profile <名字> --dump-config
 | `deepseek-v4-pro` $1.32 / $0.044 / $3.96 | **32** | 17 | **16** | 9 |
 | Claude Opus 5.6，70/130 的来源 | 29 | 16 | 15 | 8 |
 
-宿主默认模型 `deepseek-flash` 的缓存读价是输入价的 0.02，而不是 0.05，所以同样的回本次数需要约两倍的增量。**用 `deepseek-v4-pro` 时请设 `quietGainK: 70`、`steerGainK: 130`。** 价格取自 dsh 0.3.0-rc.2 自带的数据，请对照你的路由核对。
+宿主默认模型 `deepseek-flash` 的缓存读价是输入价的 0.02，而不是 0.05，所以同样的回本次数需要约两倍的增量。**用 `deepseek-v4-pro` 时请设 `quietGainK: 70`、`steerGainK: 130`。** 价格取自 dsh 0.3.0-rc.2 自带的数据，请对照你的路由核对。起作用的只是比例：OpenCode Go 上的 `deepseek-v4.1-flash`（$0.15 / $0.003 / $0.60，models.dev，2026-12-22）与 `deepseek-flash` 比例相同，默认值适用。
 
 在 220k 时私下问一次，`deepseek-flash` 约 $0.002，`deepseek-v4-pro` 约 $0.012，另加模型回答前的推理。如果 provider 的缓存已过期，则要付一次完整读取：$0.07 和 $0.29。
 
@@ -188,7 +188,7 @@ dsh --profile <名字> --dump-config
 ## 已知边界
 
 - 摘要正文由宿主摘要器写，不接受任何指令：引擎的 `summarize()` 在对话之后自己追加固定的压缩指令。必须逐字保留的内容由续跑提示，或安静压缩后的备忘来带。要改摘要就得 disable `compaction-basic` 行、子类化 `CompactionEngine`、并镜像它整套配置——取舍理由见[设计文档](docs/zh-cn/DESIGN.md)。
-- 只管主会话：子代理的上下文随它自己结束，压了也不赚。子代理会被拒绝；headless、SDK、ACP 会话没有私下提问和提醒行。
+- 只管主会话：子代理的上下文随它自己结束，压了也不赚。子代理会被拒绝；headless、SDK 会话没有私下提问和提醒行。
 - 引擎按会话解析：preset 型宿主会关掉 root 的 `compaction-basic` 行，把每个 preset 的引擎挂在**隔离的 entry group** 里，所以插件经 `ctx.agentPresets.serviceFor(agent, 'compaction')` 取，再退到 agent ctx、最后 root。`minimal` preset 的会话没有引擎，此时 `compact_now` 明确拒绝，并在回执里说明三个探针哪个是空的。
 - headless 单次任务：回合结束后宿主很快拆上下文，压缩可能落成 `abandoned:context-disposed`；TUI / web 长驻会话不受影响。
 - 一次压缩 5–15 秒（取决于窗口与路由），期间 agent 是 idle 的。
@@ -209,9 +209,9 @@ dsh plugin --profile <名字> remove dsh-self-compact
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
 ```
 
-43 项离线测试用假宿主驱动真实的插件入口（`tests/loader.mjs` 把两个宿主包换成桩）。
+44 项离线测试用假宿主驱动真实的插件入口（`tests/loader.mjs` 把两个宿主包换成桩）。
 
-0.3.0 还在真实宿主（`0.2.2-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`）上跑过，用隔离的 `DSH_HOME` 和本地假模型服务：COMPACT 会压缩且不提交提示，WAIT 不压缩，提问复用主请求的完整前缀，问题和回答都不在会话日志里。
+0.3.0 还在真实宿主（`0.2.2-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`）上跑过，用隔离的 `DSH_HOME` 和本地假模型服务：COMPACT 会压缩且不提交提示，WAIT 不压缩，提问复用主请求的完整前缀，问题和回答都不在会话日志里。0.3.1 用同样的方法经 ACP 应用在 `0.3.0-rc.4` 上跑过：提醒行会引出 `compact_now`，prompt 在续接的工作做完后才得到答复。
 
 见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)；设计笔记在 [docs/zh-cn/DESIGN.md](docs/zh-cn/DESIGN.md)。
 

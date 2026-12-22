@@ -2,6 +2,14 @@
 
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.3.1] — 2026-12-22
+
+### Fixed
+
+- ACP sessions (`dsh-acp-app`: Orca chats, editors, automation clients) now get the private
+  question and the steer line. They were treated as one-shot runs, but the ACP bridge answers a
+  prompt only after the compaction and the resumed work are done.
+
 ## [0.3.0] — 2026-12-22
 
 The plugin no longer talks to the model in the visible conversation to find a moment. It asks

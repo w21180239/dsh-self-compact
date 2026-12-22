@@ -39,11 +39,11 @@ compact_now(handoff) ► handoff file ► turn ends ► compactNow() ► work re
 
 **In a long turn** the steer line repeats after each 5% of growth (of the host's own compaction limit). The model judges the moment. `compact_now` is refused below P + 35k, unless you asked for the compaction.
 
-Subagents are denied and get no lines. Headless, SDK and ACP sessions have `compact_now` but neither the question nor the steer line: ending the turn there can end the run.
+Subagents are denied and get no lines. Headless and SDK sessions have `compact_now` but neither the question nor the steer line: ending the turn there can end the run. ACP sessions (`dsh-acp-app`: Orca, editors, automation clients) get both. The ACP bridge answers a prompt only after the compaction and the resumed work are finished, so a client that closes on the reply loses nothing.
 
 ## Requirements
 
-- DeepSeek Harness `>=0.2.2-rc.1` (0.3.0 is tested on `0.2.2-rc.1`, `0.3.0-rc.2` and `0.3.0-rc.4`).
+- DeepSeek Harness `>=0.2.2-rc.1` (0.3.0 is tested on `0.2.2-rc.1`, `0.3.0-rc.2` and `0.3.0-rc.4`; 0.3.1 on `0.3.0-rc.4`).
 - A routed model that reports a `contextWindow`; the gate has nothing to measure otherwise.
 - Node 22+ for the offline tests.
 
@@ -120,7 +120,7 @@ Quiet and steer are capped at 0.8 × the size at which the host compacts by itse
 | `deepseek-v4-pro` $1.32 / $0.044 / $3.96 | **32** | 17 | **16** | 9 |
 | Claude Opus 5.6, the source of 70/130 | 29 | 16 | 15 | 8 |
 
-Cached reads on `deepseek-flash`, the host's default model, cost 0.02 of input instead of 0.05, so it needs twice the gain for the same payback. **On `deepseek-v4-pro` set `quietGainK: 70` and `steerGainK: 130`.** The prices are those bundled with dsh 0.3.0-rc.2; check them against your route.
+Cached reads on `deepseek-flash`, the host's default model, cost 0.02 of input instead of 0.05, so it needs twice the gain for the same payback. **On `deepseek-v4-pro` set `quietGainK: 70` and `steerGainK: 130`.** The prices are those bundled with dsh 0.3.0-rc.2; check them against your route. Only the ratios matter: `deepseek-v4.1-flash` on OpenCode Go ($0.15 / $0.003 / $0.60, models.dev, 2026-12-22) has the same ones as `deepseek-flash`, so the defaults fit it.
 
 One private question at 220k costs about $0.002 on `deepseek-flash` and $0.012 on `deepseek-v4-pro`, plus any reasoning the model does first. If the provider's cache has expired, it costs a full read instead: $0.07 and $0.29.
 
@@ -190,7 +190,7 @@ The plugin talks to no service of its own. The private question resends the conv
 ## Limitations
 
 - The summary body is written by the host summarizer and takes no instructions: the engine's `summarize()` appends its own fixed instruction, after the conversation. The continuation, or the note after a quiet compaction, carries what must stay verbatim. Steering the summary means disabling the `compaction-basic` row, subclassing `CompactionEngine`, and mirroring its whole configuration — see [Design](docs/en/DESIGN.md) for why that trade is deferred.
-- Main session only: a subagent's context ends with the subagent, so compacting it buys nothing. Subagents are denied; headless, SDK and ACP sessions get neither the question nor the steer line.
+- Main session only: a subagent's context ends with the subagent, so compacting it buys nothing. Subagents are denied; headless and SDK sessions get neither the question nor the steer line.
 - The engine is resolved per session. Preset-based hosts disable the root `compaction-basic` row and mount each preset's engine inside an **isolated entry group**, so the plugin reads it through `ctx.agentPresets.serviceFor(agent, 'compaction')`, then the agent context, then the root. A session on the `minimal` preset has no engine at all; `compact_now` then refuses with a reason that names which of the three probes was empty.
 - Headless one-shot runs tear the context down right after the turn; a compaction can land as `abandoned:context-disposed`. Long-lived TUI and web sessions are unaffected.
 - A compaction takes roughly 5–15 seconds depending on window size and route, and the agent is idle throughout.
@@ -211,9 +211,9 @@ then restart. Nothing else is touched; delete `~/.dsh/self-compact/` to drop the
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
 ```
 
-The 43 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs).
+The 44 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs).
 
-0.3.0 was also run against the real host (`0.2.2-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`) with an isolated `DSH_HOME` and a local mock model server: COMPACT compacts and submits no prompt, WAIT does not compact, the question reuses the main request's exact prefix, and neither it nor the answer is in the session log.
+0.3.0 was also run against the real host (`0.2.2-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`) with an isolated `DSH_HOME` and a local mock model server: COMPACT compacts and submits no prompt, WAIT does not compact, the question reuses the main request's exact prefix, and neither it nor the answer is in the session log. 0.3.1 was run the same way through the ACP app on `0.3.0-rc.4`, where the steer line also leads to `compact_now` and the prompt is answered after the resumed work.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Design notes: [docs/en/DESIGN.md](docs/en/DESIGN.md).
 

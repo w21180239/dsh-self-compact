@@ -773,3 +773,12 @@ test('no steer below the line or in a non-interactive session', async () => {
   const headless = quietHost('steer-headless', { services: { headlessStartup: {} } });
   assert.equal((await preStep(headless.host, fakeAgent({ id: 'steer-headless' }), 2)).messages.length, 0);
 });
+
+test('an ACP session gets the question and the steer line', async () => {
+  const { host, calls } = quietHost('acp', { answer: 'COMPACT: done', services: { acpAppStartup: { accepted: true } } });
+  const agent = fakeAgent({ id: 'acp' });
+  assert.match(lastText(await preStep(host, agent, 2)), /Call compact_now/);
+  await quietTurn(host, agent);
+  assert.equal(host.asked.length, 1);
+  assert.equal(calls.compact, 1);
+});

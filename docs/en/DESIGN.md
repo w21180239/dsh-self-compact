@@ -73,7 +73,7 @@ Rules that must hold:
 8. **After WAIT or an unclear answer** the question waits for 10k more tokens. After an error it may be asked at the next quiet moment. Falling below a line clears its state, which also covers the host's own compaction and `/compact`.
 9. **A quiet compaction submits nothing.** Only `compact_now` continues by itself, and not when a real user message arrived after it was queued.
 10. **Stale rule.** More than 3 other tool calls after `compact_now` drop the request; the next step says so.
-11. **Subagents and non-interactive sessions.** `origin === 'subagent'` or `delegationDepth > 0` is denied. Headless, SDK and ACP hosts get neither the question nor the steer line.
+11. **Subagents and non-interactive sessions.** `origin === 'subagent'` or `delegationDepth > 0` is denied. Headless and SDK hosts get neither the question nor the steer line. ACP hosts get both, whether a person or a program drives them: `dsh-acp` settles a prompt only when the agent, its maintenance work and any turn woken behind it are done (`AcpSession.settleAfterQuiescence`), so the compaction and the continuation belong to the same prompt. A compaction that needs a retry is the exception: the prompt is answered during the retry delay, and the continuation runs after it.
 
 ## 4. The lines
 

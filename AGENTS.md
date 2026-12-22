@@ -12,7 +12,7 @@ It does **not** own `ctx.compaction`. Never add code that disables the `compacti
 
 | Command | Purpose |
 |---|---|
-| `npm test` | 43 offline tests; the only gate that must pass before any change is claimed done |
+| `npm test` | 44 offline tests; the only gate that must pass before any change is claimed done |
 | `node --import ./tests/register.mjs --test tests/logic.test.mjs` | same thing, explicit loader |
 | `dsh --profile <p> --dump-config` | confirm the bundle row composes |
 
@@ -41,7 +41,7 @@ Import only from these, and declare each one as an optional peer dependency in `
 | `agent.followup(message)` | the continuation after `compact_now` only (wakes an idle agent into a new turn) |
 | `agent.session.snapshotEvents()` | real user messages (after queueing, the original request, the last 5) |
 | `agent.session.header` | `origin === 'subagent'` / `delegationDepth` for subagents, `cwd` as the profile project key |
-| `ctx.get()` for `headlessStartup`, `sdkAppStartup`, `acpAppStartup` | non-interactive session: no question, no steer line |
+| `ctx.get()` for `headlessStartup`, `sdkAppStartup` | non-interactive session: no question, no steer line. `acpAppStartup` is left out on purpose: Orca chats run on it, and the bridge answers a prompt only after the continuation |
 
 ## Invariants
 
