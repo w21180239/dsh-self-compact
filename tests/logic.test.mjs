@@ -14,14 +14,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { apply, isSubagent } from '../lib/index.js';
-import { breakEven, evaluate, learnP, measure, nudgeLevel, pickP, thresholds } from '../lib/gate.js';
-import { buildContinuation, chatClass, dominantLang, langLine, mergeLanguage, normalizeHandoff, parseSkipReason, renderHandoff } from '../lib/handoff.js';
+import { evaluate, hostLimit, learnP, linesFor, measure, pickP, steerDue } from '../lib/gate.js';
+import { buildContinuation, dominantLang, langLine, mergeLanguage, normalizeHandoff, renderHandoff } from '../lib/handoff.js';
 import { resolveConfig } from '../lib/config.js';
-import { detectNode, tierSkills, touchedPaths } from '../lib/triggers.js';
+import { sessionLogFile } from '../lib/history.js';
+import { NOTES_CAP, parseVerdict } from '../lib/judge.js';
 import { loadProfile } from '../lib/profile.js';
 
 const CFG = resolveConfig({});
-const FAST = { debounceMs: 0, retryDelayMs: 0, idlePollMs: 0, maxRetries: 1 };
+const FAST = { debounceMs: 0, retryDelayMs: 0, idlePollMs: 0, maxRetries: 1, quietAfterMin: 0 };
+// No test may find a real session log.
+process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'self-compact-home-'));
 
 /** Fresh state dir per test, so no test touches ~/.dsh. */
 function tmp(label) {
@@ -41,15 +44,31 @@ function readLog(dir) {
 function fakeHost(options = {}) {
   const tools = [];
   const listeners = [];
-  const host = { used: options.used ?? 0, window: options.window ?? 1_000_000, tools, listeners };
+  const host = { used: options.used ?? 0, window: options.window ?? 1_000_000, tools, listeners, asked: [], disposers: [] };
   const services = options.services ?? {};
   host.ctx = {
     logger: { info() {}, warn() {} },
     effect(fn) {
       const dispose = fn();
-      return typeof dispose === 'function' ? dispose : () => {};
+      if (typeof dispose === 'function') host.disposers.push(dispose);
+      return dispose;
     },
-    tools: { register(tool) { tools.push(tool); return () => {}; } },
+    tools: {
+      register(tool) { tools.push(tool); return () => {}; },
+      get: (toolName) => (options.search && toolName === 'session_event_search' ? {} : undefined),
+    },
+    llm: {
+      async* stream(request) {
+        host.asked.push(request);
+        const text = typeof options.answer === 'function' ? await options.answer(request) : options.answer ?? 'WAIT: test default';
+        if (text) {
+          yield { type: 'text-delta', index: 0, text };
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        }
+        yield { type: 'usage', usage: { inputTokens: 100, cacheReadTokens: 9_000, outputTokens: 20 } };
+        yield { type: 'finish', reason: options.finish ?? { kind: 'stop' } };
+      },
+    },
     tokenMeter: {
       contextPressure: () => ({ pressureTokens: host.used, contextWindow: host.window }),
       measure: () => ({ totalTokens: host.used }),
@@ -74,14 +93,22 @@ function fakeAgent(options) {
     id: options.id,
     status: options.status ?? 'running',
     followups: [],
+    injected: [],
+    inbox: { remove(id) { const n = agent.injected.length; agent.injected = agent.injected.filter((m) => m.id !== id); return agent.injected.length < n; } },
     ctx: options.ctx,
     session: {
       id: options.id,
       header: options.header ?? { cwd: options.cwd ?? 'D:/proj' },
       snapshotEvents: () => options.events ?? [],
+      requestHeader: () => ({ config: { provider: 'p', model: 'm', maxTokens: 32_000, reasoningEffort: 'high' }, tools: [{ name: 'read' }] }),
+      deriveMessages: () => [{ role: 'system', content: [] }, { role: 'user', content: [{ type: 'text', text: 'work' }] }],
+      toolHistory: () => ['history'],
     },
     followup(message) {
       agent.followups.push(message);
+    },
+    inject(message) {
+      agent.injected.push(message);
     },
   };
   return agent;
@@ -100,46 +127,69 @@ const lastText = (decision) => decision.messages.at(-1)?.content[0].text ?? '';
 
 // ---- gate ----
 
-test('break-even tiers follow the formula and P', () => {
-  const t = thresholds(90_000, 1_000_000, CFG);
-  // F = 1.5*10k + 0.9*90k = 96k; C(N) = (960k + N*90k) / (N-1).
-  assert.equal(Math.round(breakEven(20, 90_000, CFG)), 145263);
-  assert.equal(t.floor, 145263);
-  assert.equal(t.node, 206667);
-  assert.equal(t.work, 240000);
-  assert.equal(t.urgent, 350000);
-  assert.equal(t.heavy, false);
-  const smaller = thresholds(60_000, 1_000_000, CFG);
-  assert.ok(smaller.floor < t.floor, 'a smaller post-compact size lowers the floor');
+test('lines are gains over P; the floor never denies what steer asks for', () => {
+  assert.deepEqual(linesFor(80_000, 727_040, CFG), { p: 80_000, floor: 115_000, quiet: 220_000, steer: 330_000 });
+  const pro = linesFor(80_000, 727_040, resolveConfig({ quietGainK: 70, steerGainK: 130 }));
+  assert.deepEqual([pro.quiet, pro.steer], [150_000, 210_000]);
 });
 
-test('a small window caps every tier at 80% and keeps a 25k gain', () => {
-  const t = thresholds(90_000, 128_000, CFG);
-  assert.equal(t.urgent, 115_000, 'raised from 102.4k to P + 25k');
-  assert.equal(t.floor, 115_000);
-  assert.equal(t.node, 115_000);
+test('the host limit follows its ratio, output reserve, headroom and model policy', () => {
+  const engine = { thresholdRatio: 0.8, headroomTokens: 65_536, modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.5 }] };
+  assert.equal(hostLimit(engine, { provider: 'x', model: 'y', maxTokens: 256_000 }, 1_048_576), 727_040);
+  assert.equal(hostLimit(engine, { provider: 'p', model: 'm', maxTokens: 256_000 }, 1_048_576), 524_288);
+  assert.equal(hostLimit(undefined, undefined, 1_000_000), 800_000, 'host defaults without an engine config');
+  assert.equal(hostLimit(engine, { maxTokens: 256_000 }, 200_000), 160_000, 'no room left: the ratio alone');
 });
 
-test('the gate denies below the floor, passes above, and honours enabled', () => {
-  const t = thresholds(90_000, 1_000_000, CFG);
-  const low = evaluate({ used: 120_000, window: 1_000_000, pct: 0.12 }, t, true, 'en');
-  assert.equal(low.ok, false);
-  assert.equal(low.reason, 'below-floor');
-  assert.match(low.detail, /12\.0%/);
-  assert.match(low.detail, /break-even floor 14\.5%/);
-  assert.deepEqual(evaluate({ used: 150_000, window: 1_000_000, pct: 0.15 }, t, true, 'en'), { ok: true });
-  assert.equal(evaluate({ used: 900_000, window: 1_000_000, pct: 0.9 }, t, false, 'en').reason, 'disabled');
+test('small windows cap both lines at 0.8 of the host limit, never below P + 25k', () => {
+  const at = (window, maxTokens) => linesFor(40_000, hostLimit(undefined, { maxTokens }, window), CFG);
+  assert.deepEqual(at(200_000, 32_000), { p: 40_000, floor: 75_000, quiet: 81_971, steer: 81_971 });
+  assert.deepEqual(at(128_000, 8_000), { p: 40_000, floor: 65_000, quiet: 65_000, steer: 65_000 });
 });
 
-test('a user-requested compaction bypasses the floor, but not the enabled switch', () => {
-  const t = thresholds(90_000, 1_000_000, CFG);
+test('the gate denies below the floor; user_requested skips the floor, not the switch', () => {
+  const t = linesFor(90_000, 727_040, CFG);
   const low = { used: 120_000, window: 1_000_000, pct: 0.12 };
-  assert.deepEqual(evaluate(low, t, true, 'en', true), { ok: true });
-  assert.equal(evaluate(low, t, false, 'en', true).reason, 'disabled');
   const denied = evaluate(low, t, true, 'en');
   assert.equal(denied.reason, 'below-floor');
-  assert.match(denied.detail, /user_requested: true/);
+  assert.match(denied.detail, /12\.0%.*floor 12\.5%.*user_requested: true/);
   assert.match(evaluate(low, t, true, 'zh').detail, /user_requested: true/);
+  assert.deepEqual(evaluate({ used: 125_000, window: 1_000_000, pct: 0.125 }, t, true, 'en'), { ok: true });
+  assert.deepEqual(evaluate(low, t, true, 'en', true), { ok: true });
+  assert.equal(evaluate(low, t, false, 'en', true).reason, 'disabled');
+});
+
+test('steer repeats per 5% of the limit', () => {
+  assert.equal(steerDue(329_000, undefined, 330_000, 700_000), false);
+  assert.equal(steerDue(330_000, undefined, 330_000, 700_000), true);
+  assert.equal(steerDue(364_000, 330_000, 330_000, 700_000), false);
+  assert.equal(steerDue(365_000, 330_000, 330_000, 700_000), true);
+});
+
+test('unknown and removed keys are ignored, bad values rejected', () => {
+  const config = resolveConfig({ floorCalls: 1, turnEndCheck: true, quietAfterMin: 0.5 });
+  assert.equal('floorCalls' in config || 'turnEndCheck' in config, false);
+  assert.equal(config.quietAfterMin, 0.5);
+  assert.throws(() => resolveConfig({ quietGainK: -1 }), /non-negative/);
+  assert.throws(() => resolveConfig({ quietCompact: 'yes' }), /boolean/);
+});
+
+test('verdicts parse from the first line only; notes are capped', () => {
+  assert.deepEqual(parseVerdict('**COMPACT**: done\nat step 3\nnext: ship'), { compact: true, reason: 'done', notes: 'at step 3\nnext: ship' });
+  assert.equal(parseVerdict('WAIT: live hypothesis').compact, false);
+  assert.equal(parseVerdict('I would COMPACT here'), undefined);
+  assert.equal(parseVerdict('COMPACTED: x'), undefined);
+  assert.equal(parseVerdict(''), undefined);
+  assert.equal(parseVerdict(`COMPACT: x\n${'n'.repeat(9_000)}`).notes.length, NOTES_CAP);
+});
+
+test('the newest generation of a session log is found under the dsh home', () => {
+  const home = tmp('home');
+  const dir = path.join(home, 'sessions', '--proj--', 'sid');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const f of ['session.jsonl', 'session.v2.jsonl.zstd', 'session.v10.jsonl.zstd', 'session.lock']) fs.writeFileSync(path.join(dir, f), '');
+  assert.equal(sessionLogFile('sid', home), path.join(dir, 'session.v10.jsonl.zstd'));
+  assert.equal(sessionLogFile('other', home), undefined);
 });
 
 test('the exact measurement outranks the stale sample, and the sample is the fallback', () => {
@@ -148,16 +198,6 @@ test('the exact measurement outranks the stale sample, and the sample is the fal
   const failing = { ...meter, measure: () => { throw new Error('inactive context'); } };
   assert.equal(measure(failing, {}).used, 303_035);
   assert.equal(measure({ ...meter, measure: () => ({ totalTokens: 0 }) }, {}).used, 303_035);
-});
-
-test('nudges open at the node tier, repeat per step and escalate at urgent', () => {
-  const t = thresholds(90_000, 1_000_000, CFG);
-  const step = 50_000;
-  assert.equal(nudgeLevel(200_000, undefined, t, step), 'none');
-  assert.equal(nudgeLevel(210_000, undefined, t, step), 'soft');
-  assert.equal(nudgeLevel(240_000, 210_000, t, step), 'none');
-  assert.equal(nudgeLevel(262_000, 210_000, t, step), 'soft');
-  assert.equal(nudgeLevel(351_000, 340_000, t, step), 'urgent', 'crossing urgent escalates at once');
 });
 
 test('P learning: EWMA, damped outliers, reset after three, and the fallback order', () => {
@@ -175,11 +215,6 @@ test('P learning: EWMA, damped outliers, reset after three, and the fallback ord
   assert.equal(pickP(profile, 'b'), 70_000);
   assert.equal(pickP({ byProject: {} }, 'b', undefined, 30_000), 55_000);
   assert.equal(pickP({ byProject: {} }, 'b'), 90_000);
-});
-
-test('configuration rejects a call count that would divide by zero', () => {
-  assert.throws(() => resolveConfig({ floorCalls: 1 }), /at least 2/);
-  assert.throws(() => resolveConfig({ cacheReadRatio: 0 }), /greater than 0/);
 });
 
 // ---- handoff ----
@@ -203,7 +238,7 @@ test('handoff rendering and continuation carry the sections verbatim', () => {
   assert.match(continuation, /next: review the diff/);
   assert.match(continuation, /standing orders \(verbatim\):\n- never force-push\n- answer in Chinese/);
   assert.match(continuation, /pending \(verbatim\):\n- subagent report/);
-  assert.match(continuation, /session_event_search/);
+  assert.ok(!continuation.includes('session_event_search'), 'the search tool is named only where it is mounted');
 });
 
 test('the opening request is skipped while it is still a recent message', () => {
@@ -250,8 +285,6 @@ test('language rules: given wins, then inherited, then detected; the line leads 
   assert.equal(inherited.source, 'inherited');
   assert.deepEqual(inherited.outputs, ['code in English']);
   assert.deepEqual(mergeLanguage(undefined, undefined, 'zh', 'zh'), { chat: '中文', outputs: [], source: 'detected' });
-  assert.equal(chatClass('中文为主，术语英文'), 'zh');
-  assert.equal(chatClass('English; Chinese quotes ok'), 'en');
   const { handoff } = normalizeHandoff({ node: 'n', next_step: 's', language: { chat: 'Chinese', outputs: ['commits in English'] } });
   const text = buildContinuation(handoff, { beforePct: 1, afterPct: 1, file: 'f', dropped: 0 });
   assert.equal(text.split('\n')[0], langLine(handoff.language, 'en'));
@@ -261,54 +294,7 @@ test('language rules: given wins, then inherited, then detected; the line leads 
   assert.equal(normalizeHandoff({ node: 'n', next_step: 's', language: 42 }).handoff.language, undefined, 'malformed never blocks');
 });
 
-test('skip reasons parse from the self-check answer', () => {
-  assert.equal(parseSkipReason('skip: still debugging'), 'still debugging');
-  assert.equal(parseSkipReason('skip：等用户回复'), '等用户回复');
-  assert.equal(parseSkipReason('skip'), undefined);
-  assert.equal(parseSkipReason('done, compacting'), undefined);
-});
-
 // ---- triggers ----
-
-test('node detection maps dsh tools to strong and weak signals', () => {
-  assert.deepEqual(detectNode('bash', { command: 'git push origin main' }), { kind: 'push', strength: 'strong' });
-  assert.deepEqual(detectNode('pwsh', { command: 'gh pr create --fill' }), { kind: 'pr', strength: 'strong' });
-  assert.deepEqual(detectNode('bash', { command: 'git commit -m x' }), { kind: 'commit', strength: 'weak' });
-  assert.deepEqual(detectNode('bash', { command: 'npm test' }), { kind: 'tests', strength: 'weak' });
-  assert.equal(detectNode('bash', { command: 'npm test' }, { isError: true }), undefined, 'a failed call is no node');
-  assert.deepEqual(detectNode('write', { file_path: 'D:\\repo\\docs\\plans\\x.md' }), { kind: 'spec-plan', strength: 'strong' });
-  assert.deepEqual(detectNode('apply_patch', { input: '*** Begin Patch\n*** Add File: specs/a.md\n' }), { kind: 'spec-plan', strength: 'strong' });
-  assert.deepEqual(detectNode('write', { file_path: 'notes/readme.md' }), { kind: 'doc-written', strength: 'weak' });
-  assert.equal(detectNode('edit', { file_path: 'notes/readme.md' }), undefined);
-  assert.deepEqual(detectNode('todo_write', { todos: [{ content: 'a', status: 'completed' }] }), { kind: 'todos-done', strength: 'strong' });
-  assert.equal(detectNode('todo_write', { todos: [{ content: 'a', status: 'in_progress' }] }), undefined);
-  assert.deepEqual(detectNode('subagent', { prompt: 'x' }), { kind: 'agent-done', strength: 'weak' });
-});
-
-test('touched paths come from file tools and path-like shell tokens', () => {
-  assert.deepEqual(touchedPaths('read', { file_path: 'a/b.md' }), [{ path: 'a/b.md', file: true }]);
-  assert.deepEqual(touchedPaths('grep', { pattern: 'x', path: 'skills/a' }), [{ path: 'skills/a', file: false }]);
-  const shell = touchedPaths('bash', { command: 'cat ~/.dsh/skills/x/ref.md:12 | head' });
-  assert.deepEqual(shell, [{ path: '~/.dsh/skills/x/ref.md', file: true }]);
-});
-
-test('skill tiers: keep wins, drop marks done, recent use or a high miss rate is hot', () => {
-  const skills = [
-    { name: 'a', lastUse: 100 },
-    { name: 'b', lastUse: 10 },
-    { name: 'c', lastUse: 10 },
-    { name: 'plug:d', lastUse: 100 },
-  ];
-  const { hot, done } = tierSkills(skills, {
-    keep: ['b'],
-    drop: ['d'],
-    now: 105,
-    priors: { c: { compactions: 4, refMisses: 2 } },
-    hotWindow: 20,
-  });
-  assert.deepEqual(hot.map((s) => s.name), ['a', 'b', 'c']);
-  assert.deepEqual(done.map((s) => s.name), ['plug:d']);
-});
 
 test('subagents are recognised from the session header', () => {
   assert.equal(isSubagent({ session: { header: { origin: 'subagent' } } }), true);
@@ -482,26 +468,6 @@ test('a null compaction result is skipped, a throwing one retried then failed', 
   assert.equal(readLog(failDir).at(-1).result, 'failed:busy');
 });
 
-test('a post-compaction reread of the handoff is counted and reported as a rate', async () => {
-  const dir = tmp('reread');
-  const host = fakeHost({ used: 600_000, compact: async () => ({ shadowedTokenCount: 100 }) });
-  apply(host.ctx, { ...FAST, rereadWindowMs: 60_000, dataDir: dir });
-  const agent = fakeAgent({ id: 'reread' });
-  await host.tool().execute({ node: 'node', next_step: 'step' }, execOf(agent));
-  agent.status = 'idle';
-  await settle();
-  const handoff = path.join(dir, 'handoff', fs.readdirSync(path.join(dir, 'handoff'))[0]);
-  const onResult = host.listener('tools/result');
-  onResult({ agent, name: 'read', arguments: { file_path: 'src/unrelated.js' } }, { isError: false });
-  onResult({ agent, name: 'read', arguments: { file_path: handoff } }, { isError: false });
-  await host.tool().execute({ node: 'second', next_step: 'step' }, execOf(agent));
-  const log = readLog(dir);
-  assert.equal(log.find((e) => e.result === 'reread')?.tool, 'read');
-  const rate = log.find((e) => e.result === 'reread-rate');
-  assert.equal(rate?.calls, 2);
-  assert.equal(rate?.rereads, 1);
-});
-
 test('the engine is found in the preset group, the agent context, or behind the inject guard', async () => {
   const run = async (ctxPatch, agentCtx, id) => {
     const host = fakeHost({ used: 520_000, rootEngine: false });
@@ -521,114 +487,13 @@ test('the engine is found in the preset group, the agent context, or behind the 
   assert.match(await run({}, undefined, 'no-engine'), /no compaction engine/);
 });
 
-test('subagents are denied and get no nudges', async () => {
+test('subagents are denied and get neither path', async () => {
   const host = fakeHost({ used: 600_000 });
   apply(host.ctx, { ...FAST, dataDir: tmp('sub') });
   const child = fakeAgent({ id: 'child', header: { origin: 'subagent' } });
   assert.match(await host.tool().execute({ node: 'n', next_step: 's' }, execOf(child)), /only the main session/);
   const decision = await preStep(host, child, 1, [userEvent('x').data]);
   assert.equal(decision.messages.length, 0);
-});
-
-test('pre-step: one nudge per step band, block-start hint on a human prompt only', async () => {
-  // The first step's 50k becomes the baseline: P = 75k, floor ~126k, node ~183k.
-  const host = fakeHost({ used: 50_000 });
-  apply(host.ctx, { ...FAST, dataDir: tmp('nudge') });
-  const agent = fakeAgent({ id: 'nudge' });
-  assert.equal((await preStep(host, agent, 1)).messages.length, 0, 'below the floor: silent');
-
-  host.used = 215_000;
-  const human = await preStep(host, agent, 1, [userEvent('next task').data]);
-  assert.match(lastText(human), /opens a new block of work/);
-  const machine = await preStep(host, agent, 2);
-  assert.match(lastText(machine), /past the break-even line/, 'the nudge rides a later step');
-  assert.equal((await preStep(host, agent, 3)).messages.length, 0, 'same band does not nudge twice');
-});
-
-test('a node signal flags the next step once per turn', async () => {
-  const dir = tmp('nodeflag');
-  const host = fakeHost({ used: 160_000 });
-  apply(host.ctx, { ...FAST, dataDir: dir });
-  const agent = fakeAgent({ id: 'nodeflag' });
-  await preStep(host, agent, 1);
-  host.listener('tools/result')({ agent, name: 'bash', arguments: { command: 'git push' } }, { isError: false });
-  host.listener('tools/result')({ agent, name: 'bash', arguments: { command: 'gh pr create' } }, { isError: false });
-  const next = await preStep(host, agent, 2);
-  assert.match(lastText(next), /The git push just now looks like a node/);
-  assert.equal(readLog(dir).filter((e) => e.result === 'node-nudge').length, 1);
-});
-
-test('a weak node below the node tier does not flag', async () => {
-  const host = fakeHost({ used: 160_000 });
-  apply(host.ctx, { ...FAST, dataDir: tmp('weak') });
-  const agent = fakeAgent({ id: 'weak' });
-  await preStep(host, agent, 1);
-  host.listener('tools/result')({ agent, name: 'bash', arguments: { command: 'git commit -m x' } }, { isError: false });
-  assert.equal((await preStep(host, agent, 2)).messages.length, 0);
-});
-
-test('turn-end self-check fires after a node and logs the skip reason', async () => {
-  const dir = tmp('selfcheck');
-  const events = [];
-  const host = fakeHost({ used: 160_000 });
-  apply(host.ctx, { ...FAST, dataDir: dir });
-  const agent = fakeAgent({ id: 'selfcheck', events });
-  await preStep(host, agent, 1, [userEvent('ship it').data]);
-  host.listener('tools/result')({ agent, name: 'bash', arguments: { command: 'git push' } }, { isError: false });
-  agent.status = 'idle';
-  host.listener('agent/status')({ status: 'idle', agent });
-  await settle();
-  assert.equal(agent.followups.length, 1);
-  assert.match(agent.followups[0].content[0].text, /^\[self-compact self-check\] The last turn showed a node signal \(git push\)/);
-
-  // The check turn: no tool call, the model answers skip.
-  agent.status = 'running';
-  await preStep(host, agent, 1, []);
-  events.push(assistantEvent('skip: waiting for CI'));
-  agent.status = 'idle';
-  host.listener('agent/status')({ status: 'idle', agent });
-  await settle();
-  const log = readLog(dir);
-  assert.deepEqual(log.filter((e) => e.result.startsWith('self-check')).map((e) => e.result), ['self-check', 'self-check:declined']);
-  assert.equal(log.at(-1).reason, 'waiting for CI');
-  assert.equal(agent.followups.length, 1, 'no second check without tool activity');
-});
-
-test('a declined check is not followed by a size-only check', async () => {
-  // Live: a node check declined at 19.6%, then a long-stretch check fired 2 s later.
-  const dir = tmp('declined-size');
-  const events = [];
-  const host = fakeHost({ used: 300_000 });
-  apply(host.ctx, { ...FAST, dataDir: dir });
-  const agent = fakeAgent({ id: 'declined-size', events });
-  await preStep(host, agent, 1, [userEvent('go').data]);
-  host.listener('tools/result')({ agent, name: 'todo_write', arguments: { todos: [{ content: 'x', status: 'completed' }] } }, { isError: false });
-  agent.status = 'idle';
-  host.listener('agent/status')({ status: 'idle', agent });
-  await settle();
-  assert.equal(agent.followups.length, 1);
-
-  // The check turn: a tool call still lands, then the model declines.
-  agent.status = 'running';
-  await preStep(host, agent, 1, []);
-  host.listener('tools/result')({ agent, name: 'read', arguments: { file_path: 'x' } }, { isError: false });
-  events.push(assistantEvent('skip: nothing left'));
-  agent.status = 'idle';
-  host.listener('agent/status')({ status: 'idle', agent });
-  await settle();
-  assert.equal(agent.followups.length, 1, 'neither the check turn\'s own call nor the size tier re-asks');
-});
-
-test('no self-check in a non-interactive session', async () => {
-  const host = fakeHost({ used: 400_000, services: { headlessStartup: { task: 'x' } } });
-  apply(host.ctx, { ...FAST, dataDir: tmp('headless') });
-  const agent = fakeAgent({ id: 'headless' });
-  await preStep(host, agent, 1, [userEvent('go').data]);
-  host.listener('tools/result')({ agent, name: 'bash', arguments: { command: 'git push' } }, { isError: false });
-  agent.status = 'idle';
-  host.listener('agent/status')({ status: 'idle', agent });
-  await settle();
-  assert.equal(agent.followups.length, 0);
 });
 
 test('a queued request goes stale after more than three tool calls', async () => {
@@ -652,45 +517,6 @@ test('language rules ride the first real user prompts after a compaction', async
   const texts = [];
   for (let i = 0; i < 4; i += 1) texts.push(lastText(await preStep(host, agent, 1, [userEvent(`q${i}`).data])));
   assert.equal(texts.filter((t) => t.includes('Language rules still apply: Chat: Chinese | code in English')).length, 3);
-});
-
-test('the skill working set: refs tracked, inlined after compaction, counted in the profile', async () => {
-  const dir = tmp('skills');
-  const skillDir = path.join(dir, 'skills', 'briefcase');
-  fs.mkdirSync(path.join(skillDir, 'references'), { recursive: true });
-  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '# briefcase');
-  const ref = path.join(skillDir, 'references', 'rubric.md');
-  fs.writeFileSync(ref, 'rubric: +10 / +5 / +2');
-  const big = path.join(skillDir, 'references', 'big.md');
-  fs.writeFileSync(big, 'x'.repeat(20_000));
-
-  const host = fakeHost({ used: 600_000, compact: async () => { host.used = 50_000; return { shadowedTokenCount: 1 }; } });
-  apply(host.ctx, { ...FAST, dataDir: dir });
-  const agent = fakeAgent({ id: 'skills', cwd: dir });
-  await preStep(host, agent, 1, [userEvent('do the task').data]);
-  const onResult = host.listener('tools/result');
-  onResult({ agent, name: 'skill', arguments: { name: 'briefcase' } }, { isError: false, value: { resourceBase: { kind: 'directory', path: skillDir } } });
-  onResult({ agent, name: 'read', arguments: { file_path: ref } }, { isError: false });
-  onResult({ agent, name: 'read', arguments: { file_path: big } }, { isError: false });
-  await host.tool().execute({ node: 'n', next_step: 's' }, execOf(agent));
-  agent.status = 'idle';
-  await settle();
-  const text = agent.followups[0].content[0].text;
-  assert.match(text, /Skill working set:\n- briefcase: still in use; instructions at .*SKILL\.md/);
-  assert.match(text, /rubric: \+10 \/ \+5 \/ \+2/, 'the small ref is inlined');
-  assert.match(text, /big\.md \(re-read when needed\)/, 'the large ref is listed');
-  const done = readLog(dir).find((e) => e.result === 'done');
-  assert.deepEqual(done.skills.hot, ['briefcase']);
-  assert.equal(done.skills.listed, 1);
-  assert.equal(loadProfile(path.join(dir, 'profile.json')).skills.briefcase.compactions, 1);
-
-  // Reading the listed ref soon after counts as a miss; the inlined one as a reread.
-  onResult({ agent, name: 'read', arguments: { file_path: big } }, { isError: false });
-  onResult({ agent, name: 'read', arguments: { file_path: ref } }, { isError: false });
-  const log = readLog(dir);
-  assert.ok(log.some((e) => e.result === 'skill-ref-miss'));
-  assert.ok(log.some((e) => e.result === 'skill-ref-reread'));
-  assert.equal(loadProfile(path.join(dir, 'profile.json')).skills.briefcase.refMisses, 1);
 });
 
 test('a busy agent keeps the queue and compacts at the next idle', async () => {
@@ -727,4 +553,223 @@ test('the queue is abandoned only after the wall-clock budget expires', async ()
   const last = readLog(dir).at(-1);
   assert.equal(last.result, 'abandoned:agent-busy');
   assert.ok(last.waitedMs >= 80, 'records how long it waited');
+});
+
+// ---- quiet compaction ----
+
+/** Run one turn that ends at the current size, then let the quiet timer fire. */
+async function quietTurn(host, agent, ms = 40) {
+  agent.status = 'running';
+  await preStep(host, agent, 1, [userEvent('go').data]);
+  agent.status = 'idle';
+  host.listener('agent/status')({ status: 'idle', agent });
+  await settle(ms);
+}
+
+function quietHost(id, options = {}, config = {}) {
+  const dir = tmp(id);
+  const calls = { compact: 0 };
+  const host = fakeHost({
+    used: 400_000,
+    compact: async () => {
+      calls.compact += 1;
+      host.used = 60_000;
+      return { shadowedTokenCount: 340_000 };
+    },
+    ...options,
+  });
+  apply(host.ctx, { ...FAST, dataDir: dir, ...config });
+  return { host, dir, calls, results: () => readLog(dir).map((e) => e.result) };
+}
+
+test('COMPACT compacts silently: no prompt, the notes wait for the next turn', async () => {
+  const { host, calls, results, dir } = quietHost('quiet-yes', { answer: 'COMPACT: task finished\nPort is 48213' });
+  const agent = fakeAgent({ id: 'quiet-yes', events: [userEvent('port the plugin please')] });
+  await quietTurn(host, agent);
+  assert.equal(calls.compact, 1);
+  assert.equal(agent.followups.length, 0, 'nothing is submitted');
+  assert.equal(agent.injected.length, 1);
+  const text = agent.injected[0].content[0].text;
+  assert.match(text, /compacted while the session was quiet/);
+  assert.match(text, /```\nPort is 48213\n```/);
+  assert.match(text, /Language rules still apply: Chat: English/);
+  assert.notEqual(agent.injected[0].source.kind, 'user');
+  assert.deepEqual(results(), ['judge:compact', 'quiet-done', 'p-sample']);
+  assert.equal(readLog(dir)[0].cacheRead, 9_000);
+  // Claimed with the next prompt: the rules are not repeated in that turn, and come back in the one after.
+  const claimed = [...agent.injected, userEvent('next').data];
+  assert.equal((await preStep(host, agent, 1, claimed)).messages.length, 0);
+  assert.match(lastText(await preStep(host, agent, 1, [userEvent('and then').data])), /Language rules still apply/);
+});
+
+test('WAIT does not compact and is asked again only after 10k more', async () => {
+  const { host, calls, results } = quietHost('quiet-no', { answer: 'WAIT: comparing values just measured' });
+  const agent = fakeAgent({ id: 'quiet-no' });
+  await quietTurn(host, agent);
+  assert.equal(calls.compact, 0);
+  assert.equal(agent.injected.length, 0);
+  assert.deepEqual(results(), ['judge:wait']);
+  host.used = 409_000;
+  await quietTurn(host, agent);
+  assert.equal(host.asked.length, 1, 'under 10k of growth');
+  host.used = 410_000;
+  await quietTurn(host, agent);
+  assert.equal(host.asked.length, 2);
+  assert.equal(calls.compact, 0);
+});
+
+test('no verdict, a failed call, a cut-off answer or a tool call does not compact', async () => {
+  const cases = [
+    ['unclear', { answer: 'Let me think about it' }, 'judge:unclear'],
+    ['empty', { answer: '' }, 'judge:unclear'],
+    ['throws', { answer: async () => { throw new Error('boom'); } }, 'judge:failed'],
+    ['error', { answer: 'COMPACT: x', finish: { kind: 'error', failure: { message: 'overloaded' } } }, 'judge:failed'],
+    ['cut', { answer: 'COMPACT: x', finish: { kind: 'max-tokens' } }, 'judge:failed'],
+    ['tool', { answer: 'COMPACT: x', finish: { kind: 'tool-calls' } }, 'judge:failed'],
+  ];
+  for (const [id, options, expected] of cases) {
+    const { host, calls, results } = quietHost(`quiet-${id}`, options);
+    await quietTurn(host, fakeAgent({ id: `quiet-${id}` }));
+    assert.equal(calls.compact, 0, id);
+    assert.deepEqual(results(), [expected], id);
+  }
+});
+
+test('the question replays the main request with one message appended', async () => {
+  const { host } = quietHost('quiet-prefix');
+  const agent = fakeAgent({ id: 'quiet-prefix' });
+  await quietTurn(host, agent);
+  const [request] = host.asked;
+  const { config, tools } = agent.session.requestHeader();
+  assert.deepEqual({ provider: request.provider, model: request.model, maxTokens: request.maxTokens, reasoningEffort: request.reasoningEffort }, config);
+  assert.deepEqual(request.tools, tools);
+  assert.deepEqual(request.messages.slice(0, -1), agent.session.deriveMessages());
+  assert.match(request.messages.at(-1).content[0].text, /Decide whether this is a good point/);
+  assert.deepEqual(request.toolHistory, ['history']);
+  assert.equal(request.sessionId, 'quiet-prefix');
+});
+
+test('a new turn voids the verdict and aborts the question', async () => {
+  let answer;
+  const { host, calls, results } = quietHost('quiet-void', { answer: () => new Promise((resolve) => { answer = resolve; }) });
+  const agent = fakeAgent({ id: 'quiet-void' });
+  await quietTurn(host, agent);
+  agent.status = 'running';
+  host.listener('agent/status')({ status: 'running', agent });
+  assert.equal(host.asked[0].signal.aborted, true);
+  agent.status = 'idle';
+  answer('COMPACT: done');
+  await settle();
+  assert.equal(calls.compact, 0);
+  assert.equal(agent.injected.length, 0);
+  assert.deepEqual(results(), ['judge:void']);
+});
+
+test('a new turn inside the quiet period stops the question', async () => {
+  const { host } = quietHost('quiet-timer', {}, { quietAfterMin: 0.002 });
+  const agent = fakeAgent({ id: 'quiet-timer' });
+  await quietTurn(host, agent, 10);
+  await preStep(host, agent, 1, [userEvent('more').data]);
+  await settle(200);
+  assert.equal(host.asked.length, 0);
+});
+
+test('a retry does not ask again, and a failure leaves no note behind', async () => {
+  let attempts = 0;
+  const flaky = quietHost('quiet-retry', {
+    answer: 'COMPACT: done',
+    compact: async () => {
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error('summary failed'), { code: 'summary' });
+      return { shadowedTokenCount: 1 };
+    },
+  });
+  const a = fakeAgent({ id: 'quiet-retry' });
+  await quietTurn(flaky.host, a, 80);
+  assert.equal(attempts, 2);
+  assert.equal(flaky.host.asked.length, 1);
+  assert.equal(a.injected.length, 1);
+  assert.deepEqual(flaky.results().slice(0, 3), ['judge:compact', 'retry:summary', 'quiet-done']);
+
+  const broken = quietHost('quiet-broken', { answer: 'COMPACT: done', compact: async () => { throw Object.assign(new Error('no'), { code: 'summary' }); } });
+  const b = fakeAgent({ id: 'quiet-broken' });
+  await quietTurn(broken.host, b, 80);
+  assert.equal(b.injected.length, 0);
+  assert.equal(broken.results().at(-1), 'quiet-failed:summary');
+});
+
+test('a turn that starts between retries ends the quiet run without its note', async () => {
+  const { host, results } = quietHost('quiet-super', { answer: 'COMPACT: done', compact: async () => { throw Object.assign(new Error('no'), { code: 'summary' }); } }, { retryDelayMs: 80 });
+  const agent = fakeAgent({ id: 'quiet-super' });
+  await quietTurn(host, agent);
+  agent.status = 'running';
+  host.listener('agent/status')({ status: 'running', agent });
+  await settle(120);
+  assert.equal(agent.injected.length, 0);
+  assert.equal(results().at(-1), 'quiet-superseded');
+});
+
+test('no question below the quiet line, when off, in a subagent or a non-interactive session', async () => {
+  const cases = [
+    ['small', { used: 150_000 }, {}, {}],
+    ['off', {}, { quietCompact: false }, {}],
+    ['disabled', {}, { enabled: false }, {}],
+    ['child', {}, {}, { header: { origin: 'subagent' } }],
+    ['headless', { services: { headlessStartup: {} } }, {}, {}],
+    ['engineless', { rootEngine: false }, {}, {}],
+  ];
+  for (const [id, options, config, agentOptions] of cases) {
+    const { host } = quietHost(`none-${id}`, options, config);
+    await quietTurn(host, fakeAgent({ id: `none-${id}`, ...agentOptions }));
+    assert.equal(host.asked.length, 0, id);
+  }
+});
+
+test('the note names the search tool where it is mounted, else the session log file', async () => {
+  const withTool = quietHost('hist-tool', { answer: 'COMPACT: x', search: true });
+  const a = fakeAgent({ id: 'hist-tool' });
+  await quietTurn(withTool.host, a);
+  assert.match(a.injected[0].content[0].text, /session_event_search/);
+
+  const dir = path.join(process.env.DSH_HOME, 'sessions', 'p', 'hist-file');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), '');
+  const withFile = quietHost('hist-file', { answer: 'COMPACT: x' });
+  const b = fakeAgent({ id: 'hist-file' });
+  await quietTurn(withFile.host, b);
+  assert.ok(b.injected[0].content[0].text.includes(path.join(dir, 'session.v4.jsonl.zstd')));
+});
+
+test('disposal stops a pending question', async () => {
+  const { host } = quietHost('quiet-dispose', {}, { quietAfterMin: 0.002 });
+  await quietTurn(host, fakeAgent({ id: 'quiet-dispose' }), 10);
+  for (const dispose of host.disposers) dispose();
+  await settle(200);
+  assert.equal(host.asked.length, 0);
+});
+
+// ---- steer ----
+
+test('steer: from step 2, once per 5% of the limit, silent while a request is queued', async () => {
+  // Host defaults, 32k output: limit 800k, step 40k. P falls back to 90k, steer 340k.
+  const { host, results } = quietHost('steer', { used: 400_000 });
+  const agent = fakeAgent({ id: 'steer' });
+  assert.equal((await preStep(host, agent, 1, [userEvent('go').data])).messages.length, 0, 'the prompt comes first');
+  const text = lastText(await preStep(host, agent, 2));
+  assert.match(text, /Context 40%\. Call compact_now at the next safe step.*You judge the moment/);
+  host.used = 430_000;
+  assert.equal((await preStep(host, agent, 3)).messages.length, 0);
+  host.used = 441_000;
+  assert.match(lastText(await preStep(host, agent, 4)), /Context 44\.1%/);
+  assert.deepEqual(results(), ['steer', 'steer']);
+  await host.tool().execute({ node: 'n', next_step: 's' }, execOf(agent));
+  host.used = 600_000;
+  assert.equal((await preStep(host, agent, 5)).messages.length, 0);
+});
+
+test('no steer below the line or in a non-interactive session', async () => {
+  const small = quietHost('steer-small', { used: 300_000 });
+  assert.equal((await preStep(small.host, fakeAgent({ id: 'steer-small' }), 2)).messages.length, 0);
+  const headless = quietHost('steer-headless', { services: { headlessStartup: {} } });
+  assert.equal((await preStep(headless.host, fakeAgent({ id: 'steer-headless' }), 2)).messages.length, 0);
 });

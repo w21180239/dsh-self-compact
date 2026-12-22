@@ -9,19 +9,19 @@ Every record carries `ts` (ISO 8601) and `session` (session id). Records about a
 | `result` | Written when | Extra fields |
 |---|---|---|
 | `queued` | the gate accepted the call and the handoff was written | `pct`, `file` (absolute handoff path), `langSource`; `userRequested: true` when the call carried `user_requested: true` (the floor was skipped) |
-| `done` | compaction returned a result | `beforePct`, `afterPct`, `dropped` (`result.shadowedTokenCount`), `durationMs`, `langSource`, optional `skills` |
+| `done` | compaction returned a result | `beforePct`, `afterPct`, `dropped` (`result.shadowedTokenCount`), `durationMs`, `langSource` |
 | `p-sample` | the post-compact size was measured after a compaction | `pSample` (tokens the next request carries), `p` (the project estimate after folding it in) |
 | `continued` | the continuation prompt was submitted | — |
 | `stale` | more than 3 tool calls followed a queued request before the turn ended | — |
-| `reread` | first call after a compaction whose arguments mention the handoff file | `tool` |
-| `reread-rate` | the post-compaction watch window closed | `calls`, `rereads` |
-| `node-nudge` | a node signal was flagged to the model | `kind`, `pct` |
-| `self-check` | the turn-end self-check prompt was submitted | optional `kind` (node kind or `work`; absent for a long stretch), `pct` |
-| `self-check:compacted` | the check turn called `compact_now` | — |
-| `self-check:declined` | the check turn ended without it | optional `reason` (text after `skip:`, 200 characters max) |
-| `lang-drift` | the first answer after a compaction was in the other language | `expected`, `got` (`zh` or `en`) |
-| `skill-ref-miss` | a listed (not inlined) skill reference was read within 30 main steps of a compaction | `skill` |
-| `skill-ref-reread` | an inlined skill reference was read anyway | `skill` |
+| `steer` | the steer line was shown to the model | `pct` |
+| `judge:compact`, `judge:wait` | the private question was answered | `pct`, `reason` (200 characters max), `cacheRead`, `input`, `output` (tokens, when the provider reports usage) |
+| `judge:unclear` | the answer named no verdict first; nothing is compacted | as above, no `reason` |
+| `judge:failed` | the call failed, was cut off, or ended in a tool call; nothing is compacted | `pct`, `reason` |
+| `judge:void` | a new turn started before the answer | `pct`, optional `reason`, optional usage |
+| `quiet-done` | a quiet compaction finished | `beforePct`, `afterPct`, `dropped`, `durationMs` |
+| `quiet-superseded` | a new turn started before the compaction could run | — |
+| `quiet-<outcome>` | a quiet compaction ended otherwise; `<outcome>` is `skipped:no-range`, `failed:<code>` or `abandoned:<reason>` | as for the outcome |
+| `waiting:agent-busy` | a queued request is still waiting after `maxIdlePolls` polls; logged once | — |
 | `retry:<code>` | one attempt failed and another is queued | `reason` (first 200 characters) |
 | `skipped:no-range` | `compactNow()` returned `null` | `reason`, `durationMs` |
 | `denied:<reason>` | the gate refused the call | `pct`; `<reason>` is `below-floor` or `disabled` |
@@ -32,24 +32,26 @@ Every record carries `ts` (ISO 8601) and `session` (session id). Records about a
 
 `langSource` says where the chat language came from: `tool` (this call), `inherited` (the previous compaction), `detected` (the user's last 5 messages) or `none`.
 
-`skills` on `done` is `{ hot, done, inlinedK, listed }`: the skills carried and named finished, the thousand tokens of references inlined, and how many references were listed by path.
+Quiet records carry no `node`: nobody named one.
 
 ## Example
 
 ```json
 {"ts":"2026-11-18T04:54:06.301Z","session":"s-da68","node":"MR up","pct":21.4,"result":"queued","file":"C:\\Users\\me\\.dsh\\self-compact\\handoff\\2026-11-18T04-54-06-300Z-mr-up.md","langSource":"tool"}
-{"ts":"2026-11-18T04:54:31.807Z","session":"s-da68","node":"MR up","result":"done","beforePct":21.4,"afterPct":6.2,"dropped":171000,"durationMs":25334,"langSource":"tool","skills":{"hot":["git-workflow"],"done":[],"inlinedK":1,"listed":0}}
+{"ts":"2026-11-18T04:54:31.807Z","session":"s-da68","node":"MR up","result":"done","beforePct":21.4,"afterPct":6.2,"dropped":171000,"durationMs":25334,"langSource":"tool"}
 {"ts":"2026-11-18T04:54:31.809Z","session":"s-da68","result":"p-sample","pSample":62000,"p":62000}
 {"ts":"2026-11-18T04:54:31.810Z","session":"s-da68","node":"MR up","result":"continued"}
+{"ts":"2026-11-18T06:20:11.120Z","session":"s-da68","pct":21.8,"cacheRead":227400,"input":900,"output":160,"result":"judge:compact","reason":"the release is out and nothing is pending"}
+{"ts":"2026-11-18T06:20:29.482Z","session":"s-da68","result":"quiet-done","dropped":166000,"durationMs":18320,"beforePct":21.8,"afterPct":6.4}
 ```
 
 ## Reading the numbers
 
-- **Whether the tiers fit.** `p` converges to your real post-compact size; the tiers in the tool description follow it from the next process start. Many `denied:below-floor` lines mean the model calls too early; frequent `self-check:declined` with the same reason names what keeps blocking.
-- **Manual compactions.** `queued` with `userRequested: true` came from a user's explicit request and skipped the floor; those calls are expected below it and say nothing about the tiers.
-- **Whether the triggers work.** `node-nudge` and `self-check` without any `queued` means the model sees the prompts and declines; read the `reason`s.
-- **Whether the summary loses too much.** `rereads / calls` across several `reread-rate` lines: above ~1/3 the summary is losing what the model needs, the stated trigger for taking over `summarize()` (`docs/en/DESIGN.md` §2). Near zero the continuation is enough.
-- **Whether the skill set is sized right.** Repeated `skill-ref-miss` for one skill raises its miss rate and makes it hot by default; repeated `skill-ref-reread` means inlining did not help for that file.
+- **Whether the lines fit.** `p` converges to your real post-compact size and the lines follow it. Many `denied:below-floor` lines mean the model calls too early.
+- **Whether the question is cheap.** `cacheRead` should be close to the context size. If it is near zero, the provider's cache expired before the question: lower `quietAfterMin`.
+- **Whether the model judges well.** Read the `reason` of `judge:wait`. "Waiting for the user" or "nothing left to do" is a wrong reason.
+- **Whether steering works.** `steer` without a following `queued` means the model saw the line and kept working.
+- **Manual compactions.** `queued` with `userRequested: true` skipped the floor and says nothing about the lines.
 
 ## Failure signatures
 
@@ -58,6 +60,7 @@ Every record carries `ts` (ISO 8601) and `session` (session id). Records about a
 | `failed:busy` repeatedly | another compaction owns the durable lock, or a `/compact` is running |
 | `failed:summary` | the summarizer call failed through all retries; usually a route error |
 | `abandoned:context-disposed` | headless one-shot: the process disposed the composition first |
-| `abandoned:agent-busy` | waking input arrived after each poll; `maxIdlePolls` expired |
-| `skipped:no-range` every time | everything is inside the engine's retained tail; the session is too short |
+| `abandoned:agent-busy` | the agent never turned idle within `maxIdleWaitMs` |
+| `skipped:no-range` every time | there is nothing before the last message; the session is too short |
+| `judge:failed` every time | the route rejects or cuts off the request; read `reason` |
 | `stale` often | the model keeps working after `compact_now`; the tool reply asks it to end the turn |

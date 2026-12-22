@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for looking at this. The plugin is small on purpose: one tool, one after-turn trigger, one observer. Keep it that way.
+Thanks for looking at this. The plugin is small on purpose: one tool, one private question, one steer line. Keep it that way.
 
 ## Before you open a pull request
 
@@ -14,22 +14,22 @@ Please also say, in the pull request, whether you ran a live host, and on which 
 
 ## What belongs here
 
-- Anything that makes the compaction decision better: gate arithmetic, node/anti-node guidance, handoff shape, continuation content.
-- Observability that lets a design decision be re-checked with a number (the reread rate is the model for this).
+- Anything that makes the compaction decision better: the lines, the private question, handoff shape, what the next turn is given.
+- Observability that lets a design decision be re-checked with a number (the `judge:*` records are the model for this).
 - Fixes for lifecycle races: idle boundaries, teardown, cancellation, duplicate requests.
 
 ## What does not
 
-- Taking over `ctx.compaction` (the `compaction-basic` row). That is a different product with a different failure surface; see `docs/en/DESIGN.md` §2 for the condition under which it becomes justified, and open an issue with log evidence first.
+- Taking over `ctx.compaction` (the `compaction-basic` row). That is a different product with a different failure surface; see `docs/en/DESIGN.md` §2 for why.
 - Network calls, telemetry, or any dependency beyond the host packages.
 - Anything that needs a change inside the dsh host itself.
 
 ## Code style
 
-- ES modules, no build step, Node 22+. `lib/index.js` is the only file with lifecycle code; the rest are pure functions with tests.
+- ES modules, no build step, Node 22+. `lib/index.js` is the only file with lifecycle code; the rest have no host lifecycle and are tested directly or through it.
 - Comments carry facts and reasons, one line where possible. No restating the code.
 - `log.jsonl` field names and `result` codes are a contract (`docs/en/LOG-FORMAT.md`). Adding one is fine; renaming or dropping one is a breaking change.
-- Error paths must end in exactly one terminal log line, and a nudge must never break a step.
+- Error paths must end in exactly one terminal log line, and a line must never break a step.
 
 ## Docs
 

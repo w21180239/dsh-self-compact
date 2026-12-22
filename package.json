@@ -1,7 +1,7 @@
 {
   "name": "dsh-self-compact",
-  "version": "0.2.3",
-  "description": "Agent-initiated compaction for DeepSeek Harness: the model picks the milestone, writes the handoff, native compaction runs after the turn, and work resumes by itself.",
+  "version": "0.3.0",
+  "description": "Model-judged compaction for DeepSeek Harness: a quiet session asks the model in private and compacts without a prompt; in a long turn the model calls compact_now and work resumes by itself.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
