@@ -2,6 +2,50 @@
 
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.3.0] — 2026-12-22
+
+The plugin no longer talks to the model in the visible conversation to find a moment. It asks
+in private when the session is quiet. Port of the design of `claude-code-self-compact` 0.17.0.
+
+### Added
+
+- **Quiet compaction.** At or above P + 140k, 3 minutes after a turn, the model is asked in
+  private whether this is a good point to compact. The question reuses the main request's
+  prefix through `ctx.llm.stream()` and is never written to the session. COMPACT compacts and
+  submits nothing; WAIT asks again after 10k more tokens; no verdict, an error or a new turn
+  never compacts.
+- After a quiet compaction the next turn gets one context line (where the history can be
+  searched, the language rules) and the model's own notes, verbatim, 2,500 characters at most.
+- **Steer line.** From step 2 of a turn at or above P + 250k, one line asks for `compact_now`
+  at the next safe step; repeated per 5% of growth.
+- Keys `quietCompact`, `quietGainK`, `steerGainK`, `quietAfterMin`.
+- Log records `judge:*`, `quiet-*`, `steer`.
+
+### Changed
+
+- The floor for `compact_now` is P + 35k. The other lines are capped at 0.8 x the host's own
+  compaction limit, output reserve and headroom included, and never sit below P + 25k.
+- The gains are priced for `deepseek-flash`, the host's default model. On `deepseek-v4-pro` set
+  `quietGainK: 70` and `steerGainK: 130`. Calculation: DESIGN §4.
+- The history pointer names `session_event_search` only where that tool is mounted, else the
+  session log file. It used to name tools most profiles do not have.
+- The row now injects `llm`.
+
+### Removed (breaking)
+
+- Node flags, block-start hint, turn-end self-check, size nudges, the `heavy` note.
+- The skill working set, `keep_skills` and `drop_skills`.
+- Log records `node-nudge`, `self-check`, `self-check:*`, `lang-drift`, `reread`, `reread-rate`,
+  `skill-ref-miss`, `skill-ref-reread`, and `skills` on `done`.
+- Keys, now ignored: `floorCalls`, `nodeCalls`, `workCalls`, `floorPct`, `urgentK`, `summaryK`,
+  `cacheReadRatio`, `outputRatio`, `nudgeStepPct`, `autoNodes`, `turnEndCheck`, `hotWindow`,
+  `refInlineK`, `skillBudgetK`, `rereadWindowMs`.
+
+### Fixed
+
+- DESIGN said the newest messages stay in a retained tail. That holds for pressure compaction;
+  `compactNow()` keeps only the last message.
+
 ## [0.2.3] — 2026-12-17
 
 ### Added

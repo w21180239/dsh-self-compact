@@ -1,6 +1,6 @@
 # dsh-self-compact
 
-**让模型自己在任务节点压缩上下文：它挑时机、写交接，宿主跑原生压缩，压完自己接着做。**
+**在合适的时机压缩长会话的 DeepSeek Harness 插件。会话安静时私下问模型，同意就直接压，不插入任何提示；长回合里由模型调用 `compact_now`，压完自动接着做。**
 
 [English](README.md) · 简体中文 · [设计](docs/zh-cn/DESIGN.md) · [更新日志](docs/en/CHANGELOG.md) · [日志格式](docs/en/LOG-FORMAT.md)
 
@@ -8,44 +8,42 @@ MIT OR Apache-2.0
 
 ## 为什么
 
-长会话该压的总会压。阈值压缩在任意时刻触发，经常落在任务中间，摘要器只能猜哪段对话重要；手写 `/compact` 效果更好，但要你在场挑时机、写指令。
+阈值压缩在任意时刻触发，经常落在任务中间；在那之前，每次请求都要为整个上下文付费。手写 `/compact` 效果更好，但要你在场挑时机。
 
-这个插件把这个判断交给模型——只有它知道任务进行到哪。它**不替换压缩引擎**：`@deepseek-ai/dsh-compaction-basic` 继续持有 `ctx.compaction`，自动阈值压缩仍然是兜底，插件只决定什么时候调它公开的 `compactNow()`。
+这个插件去问模型，只有它知道任务进行到哪。它**不替换压缩引擎**：`@deepseek-ai/dsh-compaction-basic` 继续持有 `ctx.compaction`，自动压缩照常兜底、不会被推迟，插件只决定什么时候调它公开的 `compactNow()`。
 
-如果你用过 [`claude-code-self-compact`](https://github.com/w21180239/claude-code-self-compact)，这就是同一套思路移植到 Harness。结构上有一处不同：dsh 的 `compactNow()` 不接受 `instructions` 参数，所以"绝不能交给摘要器转述"的内容（standing orders、pending、next、decisions、artifacts 路径）改由续跑提示逐字携带。
+它移植自 [`claude-code-self-compact`](https://github.com/w21180239/claude-code-self-compact)。结构上有一处不同：dsh 的 `compactNow()` 不接受给摘要器的指令，所以不能依赖摘要措辞的内容，在压缩后逐字交给模型。
 
 ## 怎么工作
 
 ```
-触发：模型自己的判断、节点标记、轮末自检、新块提示
-        │
-模型调用 compact_now(handoff)
-        │
-        ├─ 门槛：上下文低于回本下限 → 拒绝，回执带当前大小和下限
-        │        用户要求压缩时除外（user_requested: true 跳过下限）
-        │
-        ├─ 交接写入 ~/.dsh/self-compact/handoff/<时间>-<节点>.md
-        ├─ 请求入队，工具返回 scheduled，本轮用一句话收尾
-        │        （入队后又调用超过 3 次工具 → 请求过期并丢弃）
-        │
-agent 进入 idle（agent/status）
-        │
-        ├─ ctx.compaction.compactNow(agent)     ← 宿主自己的引擎与摘要器
-        │      失败重试 · 返回 null 表示"没有可压的区间"
-        │
-        ├─ 量出新的 prompt 大小 → 把 P（压缩后大小）学进 profile.json
-        │
-        └─ agent.followup(续跑提示)
-               语言约定 · next · standing_orders · pending · decisions · artifacts 逐字
-               + skill 工作集（热 skill、内联的参考文件）
-               + 交接文件路径，摘要丢掉的东西去那里取
+回合结束，上下文达到安静线
+        │  3 分钟内没有新回合
+        ▼
+私下提问："现在是不是压缩的合适节点？"        （不进对话记录）
+        ├─ WAIT ─────────► 不压；再涨 10k token 才重新问
+        ├─ 没有结论、出错 ► 不压
+        ├─ 期间有新回合 ──► 结论作废
+        └─ COMPACT ──────► compactNow()；不提交任何提示
+                           模型写给自己的备忘等到下一回合再交还
+
+回合还在跑，上下文达到提醒线
+        │  一行提示：在下一个安全步骤调用 compact_now
+        ▼
+compact_now(handoff) ► 写交接文件 ► 回合结束 ► compactNow() ► 按 next_step 续接
 ```
 
-每一步都在 `~/.dsh/self-compact/log.jsonl` 留一行 JSON。
+**私下提问。** 它就是主对话自己的请求，末尾多一条消息：provider、模型、effort、工具和消息全部相同，经 `ctx.llm.stream()` 发出，和宿主摘要器用的是同一个调用，所以前缀由 provider 从缓存读取。会话里什么都不写，你和之后的回合都看不到这次问答。判断标准是：下一步只靠一份好的摘要加磁盘上的文件来做，会不会更差？在等你、后台任务在跑、剩下的活不多，都不是等待的理由；调试循环、改到一半的代码、只存在于对话里的数值或文本才是。
+
+**安静压缩之后**什么都不会运行。下一回合（通常就是你的下一条消息）带上一行上下文：完整历史在哪里查、语言约定，后面是模型在压缩前写的备忘（最多 2,500 字符）。装了 `session_event_search` 时指向这个工具，否则指向会话日志文件。
+
+**长回合里**，上下文每再涨 5%（以宿主自己的压缩上限为基数）就重复一次提醒，时机由模型判断。低于 P + 35k 时 `compact_now` 会被拒绝，你自己要求压缩时除外。
+
+子代理会被拒绝，也没有任何提示行。headless、SDK、ACP 会话有 `compact_now`，但没有私下提问和提醒行：在那里结束回合可能就结束了整次运行。
 
 ## 要求
 
-- DeepSeek Harness `>=0.2.2-rc.1`（开发与实测在 `0.2.2-rc.2`）。
+- DeepSeek Harness `>=0.2.2-rc.1`（0.3.0 在 `0.2.2-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4` 上实测）。
 - 路由模型必须报告 `contextWindow`，否则门槛没有可度量的分母。
 - 离线测试需要 Node 22+。
 
@@ -63,41 +61,13 @@ dsh plugin --profile <名字> add link:/绝对路径/dsh-self-compact
 
 **装完重启 dsh。** loader 按 URL 缓存模块，运行中的宿主不会重组已装的 bundle。
 
-确认组合进树：
+确认 `self-compact` 行组合进树：
 
 ```sh
-dsh --profile <名字> --dump-config | Select-String self-compact
+dsh --profile <名字> --dump-config
 ```
 
 然后问模型"你有哪些压缩工具"，应该能看到 `compact_now`。
-
-## 什么时候压
-
-适合调用：
-
-- 一个工作块收尾：测试绿了、MR 建好或合并了、文档写完并落盘、待办全部完成。
-- 状态刚写到磁盘并推送。
-- 换话题，或暂停后重新捡起来。
-- 子代理返回、工作已委派出去而模型在等——此时 `pending` 里列出每个运行中的任务。
-- 你说"压缩"、"继续"、"下一步"。
-
-不该调用（工具说明里写明了）：
-
-- 它自己的问题在等你回答，而那个回答决定下一步。
-- 你刚纠正它、或给了还没写进交接的新规则。
-- 卡在轮询、重试、编辑、调试循环里。
-- 接口刚报错，或后台结果还没读。
-
-### 自主触发
-
-`autoNodes` 开着（默认）时，插件会在合适的时刻提示模型。每条提示都写明：大小档位只是必要条件；三条同时满足模型才压——当前块已收尾、接下来的工作不依赖上下文里的大段原文、剩余工作够长能把这次压缩回本。所有触发都要求上下文达到下限、是主会话、宿主是交互式、且没有已排队的请求。
-
-- **节点标记。** 工具调用会被归类为节点。强信号：`git push` / `merge` / `tag`，PR 或 MR 创建 / 评审 / 合并，`gh issue comment` / `close`，对外的 `gog` / `agent-slack` / `slack` / `outlook` 发送，写入 spec/plan 文件或 `handoff*` 文件，全部完成的 `todo_write`。弱信号：`git commit`、通过的测试命令、新建的 `.md`、返回的 `subagent` / `wait_agent`。标记搭在下一步上，每轮一次；弱信号只在 node 档及以上才算。
-- **轮末自检**（`turnEndCheck`）。agent 进入 idle 时发一条提示，请模型压缩或回答 `skip: <理由>`。触发条件：出现节点之后；一轮里工具调用两次以上且上下文在 work 档；或在 node 档停留了很久。同一种触发每涨 5 个百分点最多一次，中间没有工具活动不会连发（自检那一轮里的调用不算），`ask_user_question` 之后也不发。回答 `skip:` 后，两种只看大小的触发也要等上下文再涨 5 个百分点。模型的 `skip:` 理由会写进日志。
-- **新块提示。** 下限一过，每条用户输入都带一行提示，让新块有机会从干净上下文起步。
-- **提醒。** 从 node 档起，每隔 `nudgeStepPct`（窗口的 5%）重复提醒一次；越过 urgent 档立即升级措辞：在下一个安全步骤就压，别等窗口打满。
-
-子代理会被拒绝、也没有触发；headless、SDK、ACP 会话同样没有自主触发。
 
 ## 交接里留什么
 
@@ -114,103 +84,83 @@ dsh --profile <名字> --dump-config | Select-String self-compact
 | `drop` | 否 | 可以丢掉的材料 |
 | `lessons` | 否 | 什么失败过、为什么 |
 | `language` | 否 | `{chat, outputs[]}`：对话语言，以及每个输出渠道一条约定 |
-| `keep_skills` | 否 | 工作仍在继续的 skill |
-| `drop_skills` | 否 | 工作已完成的 skill |
 
 缺必填字段会被拒绝，并点名缺哪个。
 
 **用户要求的压缩。** `user_requested: true` 不属于交接内容：只有你最新的消息明确要求压缩时模型才填，填了这个调用就跳过下限（`enabled` 仍然会拒），所以手动要求在多大的上下文都能压。ACP 宿主对低于下限的请求没有确认弹窗，调用直接通过。`queued` 记录带 `userRequested: true`。
 
-交接渲染成 Markdown 落盘，是模型可回读的持久记录。插件还会补上两样：会话的原始需求（第一条真实用户消息，1,500 字符，从只追加的日志里读，所以压缩多少次都在）和你最近 5 条消息。续跑提示逐字重复 `next` / `standing_orders` / `pending` / `decisions` / `artifacts`（单条 400 字截断，分别 24 / 12 / 16 条封顶，超出写"… 还有 N 条在交接文件里"），不依赖摘要器怎么转述。`done` / `drop` / `lessons` 只落文件——把旧结论当现状复述，比丢掉更糟。续跑提示还会指向 `session_search` / `session_event_search`，需要压缩前的原文时可以去查。
+交接渲染成 Markdown 落盘，是模型可回读的持久记录。插件还会补上两样：会话的原始需求（第一条真实用户消息，1,500 字符，从只追加的日志里读，所以压缩多少次都在）和你最近 5 条消息。续跑提示逐字重复 `next` / `standing_orders` / `pending` / `decisions` / `artifacts`（单条 400 字截断，分别 24 / 12 / 16 条封顶，超出写"… 还有 N 条在交接文件里"），不依赖摘要器怎么转述。`done` / `drop` / `lessons` 只落文件——把旧结论当现状复述，比丢掉更糟。续跑提示还会说明完整历史在哪里查。
 
-**语言约定。** 对话语言和输出约定（代码、commit、对外文字）是压缩最容易丢的东西。取值顺序：`language` 字段，其次上一次压缩的值，最后是从你最近 5 条消息检测出的语言。它放在交接文件的第一节、续跑提示的第一行，并在压缩后的前 3 条真实用户输入上重复一次。压缩后第一个回答若用了另一种语言，会记一条 `lang-drift`。
-
-**skill 工作集。** 插件按 skill 记录加载目录，以及在该目录下读过的文件（每个 skill 最多 8 个参考文件）。压缩时一个 skill 算"热"：被 `keep_skills` 点名，或在 `hotWindow` 个主步骤内用过，或学到的参考文件漏读率在 3 次以上压缩中不低于 0.3；`drop_skills` 标记为已完成。续跑提示列出每个热 skill 的 `SKILL.md`，参考文件每个最多 `refInlineK`、合计不超过 `skillBudgetK` 的部分直接内联，其余只列路径。压缩后 30 步内去读了某个只列了路径的参考文件，记为一次 `skill-ref-miss`，并写进 profile。
+**语言约定。** 对话语言和输出约定（代码、commit、对外文字）是压缩最容易丢的东西。取值顺序：`language` 字段，其次上一次压缩的值，最后是从你最近 5 条消息检测出的语言。它放在交接文件的第一节、续跑提示的第一行，并在压缩后的前 3 条真实用户输入上重复一次。
 
 ## 阈值
 
-所有档位都由 P（学到的压缩后大小）经回本公式推出，价格按 DeepSeek 系路由取值。价格都相对于缓存未命中的输入 token：`r` = 缓存读价（`cacheReadRatio`，0.1），`o` = 输出价（`outputRatio`，1.5），`S` = 摘要长度（`summaryK`，10k token），`C` = 当前上下文。
+每条线都是相对 P 的增量，P 是压缩刚结束时的上下文大小，按项目学习。
 
-- 一次压缩的成本是 `o*S + r*C + (1-r)*P`：摘要输出、摘要器重放已缓存的前缀、新前缀重新缓存。
-- 不压的成本是此后每次调用多付 `r*(C-P)`。
-- 所以压缩在 N 次调用内回本的条件是 `C ≥ C(N) = (F/r + N*P) / (N-1)`，其中 `F = o*S + (1-r)*P`。
-
-各档就是在你能设的调用次数上取 `C(N)`，每档封顶到 urgent，再抬到 `P + 25k`，保证没有任何档落在压缩后的大小上：
-
-| 档位 | 规则 | 含义 |
+| 线 | 规则 | 1M 窗口、P = 80k 时 |
 |---|---|---|
-| floor | `C(floorCalls = 20)`（若 `floorPct × 窗口` 更大则取它） | 低于它 `compact_now` 被拒，`user_requested: true` 除外 |
-| node | `C(nodeCalls = 10)` | 任何干净节点；开始提醒 |
-| work | `C(workCalls = 8)` | 一块工作之后的轮末自检 |
-| urgent | `min(urgentK = 350k, 0.8 × 窗口)` | 下一个安全步骤就压 |
+| 下限 | P + 35k | 115k：低于它拒绝 `compact_now` |
+| 安静线 | P + `quietGainK`（140k） | 220k |
+| 提醒线 | P + `steerGainK`（250k） | 330k |
 
-1M 窗口下：
+安静线和提醒线封顶在宿主自动压缩大小的 0.8 倍，且不低于 P + 25k。宿主上限是 `min(thresholdRatio × 窗口, 窗口 − maxTokens − headroomTokens)`，DeepSeek 默认配置下为 727k。小窗口由封顶决定，和增量取多少无关：
 
-| P | floor | node | work | urgent |
+| 窗口、输出预留 | 宿主上限 | P = 40k 时的安静线和提醒线 |
+|---|---|---|
+| 200k、32k | 102k | 82k |
+| 128k、8k | 54k | 65k（P + 25k），宿主会先触发 |
+
+**140 和 250 怎么来的。** 一次压缩要付：缓存读一遍上下文、写摘要、把不变的提示词头部之后的内容重新缓存。它让之后每次请求少付一份增量的缓存读。按 P = 80k、头部 30k、摘要 5k、判断回答 0.5k 计算，回本需要的请求数：
+
+| 每 1M 价格（输入 / 缓存读 / 输出） | 安静 70 | 安静 140 | 提醒 130 | 提醒 250 |
 |---|---|---|---|---|
-| 60k | 99k（9.9%） | 143k（14.3%） | 167k（16.7%） | 350k（35%） |
-| 90k | 145k（14.5%） | 207k（20.7%） | 240k（24%） | 350k（35%） |
-| 120k | 191k（19.1%） | 270k（27%） | 313k（31.3%） | 350k（35%） |
+| `deepseek-flash` $0.30 / $0.006 / $1.20 | 55 | **28** | 28 | **15** |
+| `deepseek-v4-pro` $1.32 / $0.044 / $3.96 | **32** | 17 | **16** | 9 |
+| Claude Opus 5.6，70/130 的来源 | 29 | 16 | 15 | 8 |
 
-200k 窗口、P = 90k 时，node、work、urgent 都落在 160k（80%）。
+宿主默认模型 `deepseek-flash` 的缓存读价是输入价的 0.02，而不是 0.05，所以同样的回本次数需要约两倍的增量。**用 `deepseek-v4-pro` 时请设 `quietGainK: 70`、`steerGainK: 130`。** 价格取自 dsh 0.3.0-rc.2 自带的数据，请对照你的路由核对。
 
-**P 是学出来的。** 每次压缩后立即量（`tokenMeter.measure()` 会重放新的尾部），折进 `~/.dsh/self-compact/profile.json` 里按项目和全局各一份的指数加权平均（EWMA）；离群值被压低权重，连续三个同向离群值会重置估计。多个 dsh 进程共用这个文件，所以写入在锁目录下进行，并以原子重命名落盘。规划时取第一个存在的来源：本会话最近一次采样、项目估计、全局估计（项目和全局都要有 3 个样本），最后是本会话第一个非零读数 + 25k（什么都没量过时是 65k + 25k = 90k）。工具说明按学到的 P 把各档写成 token 数；它每个进程只渲染一次，所以提示缓存不受影响。
+在 220k 时私下问一次，`deepseek-flash` 约 $0.002，`deepseek-v4-pro` 约 $0.012，另加模型回答前的推理。如果 provider 的缓存已过期，则要付一次完整读取：$0.07 和 $0.29。
 
-如果 harness 本身大到 `C(workCalls)` 达到 `urgentK`，压缩几乎不划算，模型会收到一条一次性提示：只在大的阶段交接时压。
-
-引擎默认 80% 的自动阈值压缩仍在，插件只是把"现在该不该压"交给最了解任务的一方。
+**P 是学出来的。** 每次压缩后立即测量，折进按项目和全局各一份的滑动平均，存在 `~/.dsh/self-compact/profile.json`，离群值会被削弱。取值顺序：本会话最近一次采样、项目估计、全局估计（各需 3 个样本）、本会话首个读数 + 25k，最后是 90k。
 
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 里按 `- id: self-compact` 覆盖。未知的键会被忽略。
+在 profile 的 `cordis.patch.yml` 里按 `- id: self-compact` 覆盖。未知键会被忽略。
 
 | 键 | 默认 | 含义 |
 |---|---|---|
-| `enabled` | `true` | `false`：工具仍注册，每次调用都被拒 |
-| `floorCalls` | `20` | floor = 在 N 次调用内回本所需的上下文 |
-| `nodeCalls` | `10` | 从这里起任何干净节点都可压 |
-| `workCalls` | `8` | 一块工作之后的轮末自检从这里起 |
-| `floorPct` | `0` | 可选的额外下限，窗口比例 |
-| `urgentK` | `350` | urgent 档（k token），封顶窗口的 80% |
-| `summaryK` | `10` | 估计的摘要长度，k 输出 token |
-| `cacheReadRatio` | `0.1` | 缓存命中价 / 未命中价 |
-| `outputRatio` | `1.5` | 输出价 / 未命中价 |
-| `nudgeStepPct` | `0.05` | 提醒间隔，窗口比例 |
-| `autoNodes` | `true` | 节点标记、轮末自检、新块提示 |
-| `turnEndCheck` | `true` | 只控制轮末自检 |
-| `hotWindow` | `20` | N 个主步骤内用过的 skill 会被带上 |
-| `refInlineK` | `2` | skill 参考文件内联上限（k token） |
-| `skillBudgetK` | `6` | 内联 skill 参考文件的总预算（k token） |
-| `continuation` | `true` | 压缩成功后自动续跑 |
-| `dataDir` | `''` | 状态目录；空表示 `~/.dsh/self-compact` |
-| `language` | `en` | `zh` 时工具说明、拒因、提醒、续跑提示走中文 |
+| `enabled` | `true` | `false`：拒绝所有 `compact_now`，也不提问、不提醒 |
+| `quietCompact` | `true` | 安静时私下提问，模型同意就压 |
+| `quietGainK` | `140` | 安静线，P 之上多少 k token |
+| `steerGainK` | `250` | 提醒线，P 之上多少 k token |
+| `quietAfterMin` | `3` | 多少分钟没有新回合后提问 |
+| `continuation` | `true` | `compact_now` 压缩后提交续跑提示 |
+| `dataDir` | `''` | 状态目录，空值为 `~/.dsh/self-compact` |
+| `language` | `en` | `zh`：面向模型的文案用中文 |
 
-默认值通常够用、很少需要改的时间类键：`debounceMs`（1500，回合结束到压缩或自检之间的缓冲）、`retryDelayMs`（2000）、`maxRetries`（5）、`idlePollMs`（250）、`maxIdleWaitMs`（180000，排队的压缩等 agent 变 idle 的最长时间）、`maxIdlePolls`（30，仅在 `maxIdleWaitMs` 为 0 时使用的旧轮询次数）、`rereadWindowMs`（1800000，压缩后观察调用的时长）。
+很少需要改的时间键：`debounceMs`（1500，回合结束到排队压缩之间的缓冲）、`retryDelayMs`（2000）、`maxRetries`（5）、`idlePollMs`（250）、`maxIdleWaitMs`（180000，排队的压缩等 agent 空闲多久）、`maxIdlePolls`（30，轮询多少次后记一条等待日志）。
+
+**0.3.0 删除**、现在会被忽略的键：`floorCalls`、`nodeCalls`、`workCalls`、`floorPct`、`urgentK`、`summaryK`、`cacheReadRatio`、`outputRatio`、`nudgeStepPct`、`autoNodes`、`turnEndCheck`、`hotWindow`、`refInlineK`、`skillBudgetK`、`rereadWindowMs`。
 
 ## 可观测
 
-`log.jsonl` 每步一行，超过 2 MB 后移到 `log.1.jsonl`。0.2 新增：
+`log.jsonl` 每步一行。先看这几种：
 
-- `p-sample` — 每次压缩后量到的压缩后大小，以及据此得出的项目估计。
-- `node-nudge`、`self-check`、`self-check:compacted`、`self-check:declined` — 每次触发和模型的回应，包括 `skip:` 理由。只有 `self-check` 或 `node-nudge` 而没有随后的 `queued`，说明模型看到了提示并拒绝了，去读理由。
-- `stale` — 模型在 `compact_now` 之后继续干活，请求被丢弃。
-- `lang-drift`、`skill-ref-miss`、`skill-ref-reread` — 语言约定和 skill 工作集有没有起作用。
-- `queued` 和 `done` 多了 `langSource`；`done` 多了 `skills`。
+- `judge:compact`、`judge:wait`：模型的结论和理由，带从缓存读取的 token 数。`cacheRead` 偏低说明提问没有复用对话的缓存。
+- `judge:unclear`、`judge:failed`、`judge:void`：没有压缩，以及原因。
+- `quiet-done`、`done`：压缩前后的大小。
+- 有 `steer` 而没有随后的 `queued`：模型看到提醒后继续干活。
 
-两条记录决定要不要去管摘要器：
-
-- `reread` — 压缩后第一次参数里提到交接文件的工具调用，说明模型回去读原文了。
-- `reread-rate` — 观察窗口关闭时（下个请求，或超过 `rereadWindowMs`）写出的 `calls` / `rereads`。
-
-**压缩后的调用里超过约三分之一去回读交接文件，说明摘要丢得太多**，那时接管 `summarize()` 才值；低于这个数，逐字续跑已经够用，引擎保持不动。逐字段格式见 [docs/en/LOG-FORMAT.md](docs/en/LOG-FORMAT.md)。
+全部记录见 [docs/en/LOG-FORMAT.md](docs/en/LOG-FORMAT.md)。
 
 ## 与别的插件怎么分工
 
 | | self-compact | [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | [dsh-smart-compact](https://github.com/hoyyang/dsh-smart-compact) | [dsh-block-ptc](https://github.com/mengwEX/dsh-block-ptc) |
 |---|---|---|---|---|
-| 谁挑时机 | 模型，在回本下限之上，由节点标记和轮末自检提示 | 每轮结束机械执行 | 阈值分带，或模型用 `new_context` | 模型，按块 |
+| 谁挑时机 | 模型：会话安静时私下问它，长回合里由它自己调用 | 每轮结束机械执行 | 阈值分带，或模型用 `new_context` | 模型，按块 |
 | 跑什么 | 宿主自己的摘要器 | 本地改写，0 次模型调用 | 零模型调用的换窗 | 模型写替换内容 |
-| 交接怎么活 | 结构化文件 + 逐字续跑 | 原地卡片 | 笔记 + 机械锚点 | 摘要携带 id |
+| 交接怎么活 | 结构化文件 + 逐字续跑，或模型备忘原文 | 原地卡片 | 笔记 + 机械锚点 | 摘要携带 id |
 | 替换引擎 | 不替换 | 替换 | 替换 | 不替换，但需要 Block PTC preset |
 | 默认 preset 可用 | 是 | 是 | 是 | 否 |
 
@@ -223,7 +173,7 @@ dsh --profile <名字> --dump-config | Select-String self-compact
 | [dsh-clear-mind](https://github.com/john-walks-slow/dsh-clear-mind) ★10 | `mind_map` + `clear_mind(start, end, notes)`：模型先看清自己的上下文表面，选一段区间，用它自己写的检查点替换，走宿主原生的压缩事务词汇；带阈值提醒 | 区间和**摘要都由模型自己写**，发生在回合内，所以没有摘要器调用、也不需要续跑。它的宿主 peer 范围锁在 `0.1.2-rc` 线，比本插件要求的 `0.2.2` 老 |
 | [dsh-agent-compact](https://github.com/MimicHunterZ/dsh-agent-compact) ★5 | `context_compact(startAnchor, endAnchor, summary)`，带锚点匹配、溢出归档，并用 `summarize()` 补丁让某一次调用直接返回模型写的文本 | 同样是"模型自己写摘要"，实现方式是打引擎补丁，而不是照原样用引擎 |
 
-差别是设计取舍，不是水平高低。它们的路线把输出 token 花在一次由模型自己写的大幅浓缩上，省掉额外摘要请求、也没有 idle 空档。本插件保留单一压缩代码路径，用可度量的上下文大小对照回本下限而不是模型对区间边界的感觉来做决定，也不依赖模型在一次工具调用里把 20 万 token 正确浓缩掉。
+差别是设计取舍，不是水平高低。它们的路线把输出 token 花在一次由模型自己写的大幅浓缩上，省掉额外摘要请求、也没有 idle 空档。本插件保留单一压缩代码路径，只在量出的上下文足够大时才动作，也不依赖模型在一次工具调用里把 20 万 token 正确浓缩掉。
 
 ## 数据与隐私
 
@@ -231,18 +181,19 @@ dsh --profile <名字> --dump-config | Select-String self-compact
 
 - `handoff/<时间>-<节点>.md` — 交接正文、会话 id、原始需求和你最近 5 条消息。
 - `log.jsonl` — 每步一条（完整列表见 [docs/en/LOG-FORMAT.md](docs/en/LOG-FORMAT.md)）；超过 2 MB 轮转为 `log.1.jsonl`。
-- `profile.json` — 学到的压缩后大小 P（按项目，以工作目录为键，另有全局一份），以及每个 skill 的压缩次数和参考文件漏读次数。
+- `profile.json` — 学到的压缩后大小 P（按项目，以工作目录为键，另有全局一份）。
 
-插件自己不发起网络请求；摘要由会话同一条路由、同一个账号产出。交接文件里是你自己在对话里说过的话，随时可以整个目录删掉。
+插件不连接任何自己的服务。私下提问会把对话再发一次给会话正在用的模型，走同一条路由、同一个账号，和压缩摘要一样。交接文件里是你自己在对话里说过的话，随时可以整个目录删掉。
 
 ## 已知边界
 
-- 摘要正文由宿主摘要器写，不接受任何指令：引擎的 `summarize()` 自己追加固定的压缩指令，而且它只看到被折叠的前缀。最新的消息（包括 `compact_now` 的结果）留在原样保留的尾巴里，所以把交接追加进 surface 到不了摘要器；续跑提示才是载体。要改摘要就得 disable `compaction-basic` 行、子类化 `CompactionEngine`、并镜像它整套配置——取舍理由见[设计文档](docs/zh-cn/DESIGN.md)，以及更新日志的 "Not ported" 一条。
-- 只管主会话：子代理的上下文随它自己结束，压了也不赚。子代理会被拒绝；headless、SDK、ACP 会话没有自主触发。
+- 摘要正文由宿主摘要器写，不接受任何指令：引擎的 `summarize()` 在对话之后自己追加固定的压缩指令。必须逐字保留的内容由续跑提示，或安静压缩后的备忘来带。要改摘要就得 disable `compaction-basic` 行、子类化 `CompactionEngine`、并镜像它整套配置——取舍理由见[设计文档](docs/zh-cn/DESIGN.md)。
+- 只管主会话：子代理的上下文随它自己结束，压了也不赚。子代理会被拒绝；headless、SDK、ACP 会话没有私下提问和提醒行。
 - 引擎按会话解析：preset 型宿主会关掉 root 的 `compaction-basic` 行，把每个 preset 的引擎挂在**隔离的 entry group** 里，所以插件经 `ctx.agentPresets.serviceFor(agent, 'compaction')` 取，再退到 agent ctx、最后 root。`minimal` preset 的会话没有引擎，此时 `compact_now` 明确拒绝，并在回执里说明三个探针哪个是空的。
 - headless 单次任务：回合结束后宿主很快拆上下文，压缩可能落成 `abandoned:context-disposed`；TUI / web 长驻会话不受影响。
 - 一次压缩 5–15 秒（取决于窗口与路由），期间 agent 是 idle 的。
-- 看不到键盘：插件只在 agent idle 时执行，但仍可能刚好在你开始打字时落刀。期间你提交了真消息，续跑会被丢弃（压缩本身照常完成）。
+- 看不到键盘：插件只在 agent idle 时执行，但仍可能刚好在你开始打字时落刀。期间发出的消息会等压缩结束，并让续跑作废。
+- 安静计时器在进程里：在安静期内关掉的会话，要等下一个回合结束后才会被问到。
 
 ## 卸载
 
@@ -258,17 +209,9 @@ dsh plugin --profile <名字> remove dsh-self-compact
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
 ```
 
-40 项离线测试驱动真实插件入口（`tests/loader.mjs` 把两个宿主包换成桩），覆盖回本档位与 P 的学习、门槛（含 `user_requested` 绕过）、交接渲染、语言约定、排队→压缩→续跑、用户抢话、检查点误判、`null` 结果、重试上限、提醒、节点识别与轮末自检、过期请求、skill 工作集、子代理、压缩后计量、回读率。
+43 项离线测试用假宿主驱动真实的插件入口（`tests/loader.mjs` 把两个宿主包换成桩）。
 
-0.1 版在隔离 `DSH_HOME` + headless profile 上的真机实测：
-
-```
-queued     pct 0.9%
-done       dropped 3451 tokens, durationMs 7334
-continued
-```
-
-模型在续跑回合回了 `CONTINUATION-OK`。
+0.3.0 还在真实宿主（`0.2.2-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`）上跑过，用隔离的 `DSH_HOME` 和本地假模型服务：COMPACT 会压缩且不提交提示，WAIT 不压缩，提问复用主请求的完整前缀，问题和回答都不在会话日志里。
 
 见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)；设计笔记在 [docs/zh-cn/DESIGN.md](docs/zh-cn/DESIGN.md)。
 

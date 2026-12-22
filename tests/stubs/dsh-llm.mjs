@@ -14,3 +14,22 @@ export function createUserMessage(input) {
   counter += 1;
   return { id: `stub-user-${counter}`, role: 'user', time: Date.now(), ...input };
 }
+
+/** The part of the host's stream assembler this plugin reads. */
+export class BlockAssembler {
+  #blocks = new Map();
+
+  usage = undefined;
+
+  finish = { kind: 'stop' };
+
+  push(chunk) {
+    if (chunk.type === 'block-end') this.#blocks.set(chunk.index, chunk.block);
+    if (chunk.type === 'usage') this.usage = chunk.usage;
+    if (chunk.type === 'finish') this.finish = chunk.reason;
+  }
+
+  blocks() {
+    return [...this.#blocks.values()];
+  }
+}
