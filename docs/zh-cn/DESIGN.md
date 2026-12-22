@@ -69,11 +69,12 @@ agent/status idle ─► 有排队请求：compactNow() → 日志 → 学习 P 
 4. **每个请求只写一条终态。** 每个 COMPACT 结论也一样：`quiet-<结果>`。
 5. **正在拆除的上下文算 `abandoned`，不算 `failed`**，也不重试。
 6. **新活动让结论作废。** 每次安静流程是一个对象，pre-step 或 `running` 状态会丢弃它并中止请求；拿到回答后、每次尝试压缩前都再检查一次。
-7. **重试不重新提问。** 两条路径共用一个重试循环（`maxRetries`、`retryDelayMs`）。
+7. **重试不重新提问。** 两条路径共用一个重试循环（`maxRetries`、`retryDelayMs`）。期间有新回合开始而报 `busy` 不算失败：排队的请求回去等 idle，安静流程则结束。
 8. **WAIT 或结论不清之后**，再涨 10k token 才重新问；出错后，下一个安静时刻就可以再问。大小回落到线以下会清掉该线的状态，宿主自动压缩和 `/compact` 也由此覆盖。
 9. **安静压缩不提交任何东西。** 只有 `compact_now` 会自动续接，而且入队后若有真实用户消息就不续。
-10. **过期规则。** `compact_now` 之后又调用超过 3 次其他工具，请求被丢弃，并在下一步告知模型。
-11. **子代理和非交互会话。** `origin === 'subagent'` 或 `delegationDepth > 0` 会被拒绝。headless、SDK 宿主没有提问和提醒行。ACP 宿主两样都有，不论驱动它的是人还是程序：`dsh-acp` 要等 agent、它的维护任务和随后唤醒的回合都结束才答复 prompt（`AcpSession.settleAfterQuiescence`），所以压缩和续接都算在同一个 prompt 里。例外是需要重试的压缩：prompt 会在重试等待期间得到答复，续接在那之后才跑。
+10. **不压两次。** 入队后出现 `compaction/summary` 事件，说明别的压缩先完成了：请求记为 `preempted`，仍然续接。只看上下文变小不算，因为宿主也会裁剪工具结果。
+11. **过期规则。** `compact_now` 之后又调用超过 3 次其他工具，请求被丢弃，并在下一步告知模型。
+12. **子代理和非交互会话。** `origin === 'subagent'` 或 `delegationDepth > 0` 会被拒绝。headless、SDK 宿主没有提问和提醒行。ACP 宿主两样都有，不论驱动它的是人还是程序：`dsh-acp` 要等 agent、它的维护任务和随后唤醒的回合都结束才答复 prompt（`AcpSession.settleAfterQuiescence`），所以压缩和续接都算在同一个 prompt 里。例外是需要重试的压缩：prompt 会在重试等待期间得到答复，续接在那之后才跑。
 
 ## 4. 三条线
 
@@ -142,11 +143,11 @@ N    = 成本 / 收益
 | `denied: only the main session compacts …` | 从子代理里调用 |
 | `a compaction is already scheduled (node …)` | 重复调用，原请求保留 |
 
-`log.jsonl` 的 `result`：`queued`、`done`、`p-sample`、`continued`、`stale`、`steer`、`judge:compact|wait|unclear|failed|void`、`quiet-done`、`quiet-superseded`、`quiet-<outcome>`、`retry:<code>`、`skipped:no-range`、`denied:<reason>`、`failed:<code>`、`waiting:agent-busy`、`abandoned:context-disposed|agent-busy|no-engine`。字段见 `docs/en/LOG-FORMAT.md`。
+`log.jsonl` 的 `result`：`queued`、`done`、`preempted`、`p-sample`、`continued`、`resumed`、`stale`、`steer`、`judge:compact|wait|unclear|failed|void`、`quiet-done`、`quiet-superseded`、`quiet-<outcome>`、`retry:<code>`、`skipped:no-range`、`denied:<reason>`、`failed:<code>`、`waiting:agent-busy`、`abandoned:context-disposed|agent-busy|no-engine`。字段见 `docs/en/LOG-FORMAT.md`。
 
 ## 9. 测试策略
 
-`tests/loader.mjs` 把 `@deepseek-ai/dsh-tools` 和 `@deepseek-ai/dsh-llm` 指到桩，真实插件入口因此能在裸 Node 上跑。模块解析、idle 时机、收件箱和前缀一致性只有真实宿主才能暴露：用隔离的 `DSH_HOME`，profile 由 `dsh-base`、本 bundle 和一个创建 agent 的小驱动插件组成（headless profile 算非交互），再把 `DEEPSEEK_BASE_URL` 指向本地一个会说 Messages SSE 的假服务。
+`tests/loader.mjs` 把 `@deepseek-ai/dsh-tools` 和 `@deepseek-ai/dsh-llm` 指到桩，真实插件入口因此能在裸 Node 上跑。模块解析、idle 时机、收件箱和前缀一致性只有真实宿主才能暴露。`npm run test:e2e` 会启动已安装的 `dsh`：隔离的 `DSH_HOME`，profile 由 `dsh-base`、本 bundle 和一个创建 agent 的小驱动插件组成（headless profile 算非交互），模型是本地的脚本假服务。场景：根引擎、preset 引擎、安静压缩、压缩失败、重试期间用户插话。
 
 ## 10. 0.3.0 删掉了什么
 

@@ -209,9 +209,10 @@ dsh plugin --profile <名字> remove dsh-self-compact
 
 ```sh
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
+npm run test:e2e     # 在已安装的 dsh 里跑五个场景，假模型，约一分钟
 ```
 
-44 项离线测试用假宿主驱动真实的插件入口（`tests/loader.mjs` 把两个宿主包换成桩）。
+47 项离线测试用假宿主驱动真实的插件入口（`tests/loader.mjs` 把两个宿主包换成桩）。
 
 0.3.0 还在真实宿主（`0.2.2-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`）上跑过，用隔离的 `DSH_HOME` 和本地假模型服务：COMPACT 会压缩且不提交提示，WAIT 不压缩，提问复用主请求的完整前缀，问题和回答都不在会话日志里。0.3.1 用同样的方法经 ACP 应用在 `0.3.0-rc.4` 上跑过：提醒行会引出 `compact_now`，prompt 在续接的工作做完后才得到答复。
 

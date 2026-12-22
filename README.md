@@ -211,9 +211,10 @@ then restart. Nothing else is touched; delete `~/.dsh/self-compact/` to drop the
 
 ```sh
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
+npm run test:e2e     # five scenarios in the installed dsh, scripted model, about a minute
 ```
 
-The 45 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs).
+The 47 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs).
 
 0.3.0 was also run against the real host (`0.2.2-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`) with an isolated `DSH_HOME` and a local mock model server: COMPACT compacts and submits no prompt, WAIT does not compact, the question reuses the main request's exact prefix, and neither it nor the answer is in the session log. 0.3.1 was run the same way through the ACP app on `0.3.0-rc.4`, where the steer line also leads to `compact_now` and the prompt is answered after the resumed work.
 

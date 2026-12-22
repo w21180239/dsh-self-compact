@@ -1,6 +1,6 @@
 {
   "name": "dsh-self-compact",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Model-judged compaction for DeepSeek Harness: a quiet session asks the model in private and compacts without a prompt; in a long turn the model calls compact_now and work resumes by itself.",
   "type": "module",
   "main": "lib/index.js",
@@ -43,7 +43,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --import ./tests/register.mjs --test tests/logic.test.mjs"
+    "test": "node --import ./tests/register.mjs --test tests/logic.test.mjs",
+    "test:e2e": "node tests/e2e/run.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.1 <5",

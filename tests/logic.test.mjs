@@ -276,6 +276,7 @@ test('language detection ignores code, paths and URLs', () => {
   assert.equal(dominantLang('The tests pass and the PR is open at https://github.com/x/y/pull/1.'), 'en');
   assert.equal(dominantLang('Done. The user wrote 请用中文 in the notes file.'), 'en');
   assert.equal(dominantLang('`lib/index.js`'), undefined);
+  assert.equal(dominantLang('> Please review the draft before Friday and send it back.\n\n帮我回一下'), 'zh', 'a quoted message is not the user\'s language');
 });
 
 test('language rules: given wins, then inherited, then detected; the line leads the continuation', () => {
@@ -573,6 +574,55 @@ test('the queue is abandoned only after the wall-clock budget expires', async ()
   const last = readLog(dir).at(-1);
   assert.equal(last.result, 'abandoned:agent-busy');
   assert.ok(last.waitedMs >= 80, 'records how long it waited');
+});
+
+test('a new turn that takes the idle phase costs no retry: the queue waits for its end', async () => {
+  const dir = tmp('busy-turn');
+  let attempts = 0;
+  const agent = fakeAgent({ id: 'busy-turn' });
+  const host = fakeHost({
+    used: 520_000,
+    compact: async () => {
+      attempts += 1;
+      if (attempts > 1) return { shadowedTokenCount: 10 };
+      agent.status = 'running';
+      throw Object.assign(new Error('busy'), { code: 'busy' });
+    },
+  });
+  apply(host.ctx, { ...FAST, dataDir: dir, maxRetries: 0, idlePollMs: 10, maxIdlePolls: 1, maxIdleWaitMs: 5_000 });
+  await host.tool().execute({ node: 'n', next_step: 's' }, execOf(agent));
+  agent.status = 'idle';
+  await settle(120);
+  assert.deepEqual(readLog(dir).map((e) => e.result), ['queued', 'waiting:agent-busy'], 'still queued, logged once');
+  agent.status = 'idle';
+  host.listener('agent/status')({ status: 'idle', agent });
+  await settle();
+  assert.equal(attempts, 2);
+  assert.deepEqual(readLog(dir).slice(2).map((e) => e.result), ['done', 'p-sample', 'continued']);
+});
+
+test('a compaction that landed while the request waited is not repeated, and the task resumes', async () => {
+  const run = async (id, type) => {
+    const dir = tmp(id);
+    let attempts = 0;
+    const events = [];
+    const host = fakeHost({ used: 520_000, compact: async () => { attempts += 1; return { shadowedTokenCount: 10 }; } });
+    apply(host.ctx, { ...FAST, dataDir: dir });
+    const agent = fakeAgent({ id, events });
+    await host.tool().execute({ node: 'n', next_step: 'the next step' }, execOf(agent));
+    events.push({ type, time: Date.now() + 1, data: {} });
+    host.used = 90_000;
+    agent.status = 'idle';
+    await settle();
+    return { attempts, log: readLog(dir), agent };
+  };
+  const lost = await run('preempted', 'compaction/summary');
+  assert.equal(lost.attempts, 0);
+  assert.deepEqual(lost.log.map((e) => e.result), ['queued', 'preempted', 'continued']);
+  assert.equal(lost.log[1].dropped, 430_000);
+  assert.match(lost.agent.followups[0].content[0].text, /the next step/);
+  const pruned = await run('pruned', 'compaction/prune');
+  assert.equal(pruned.attempts, 1, 'pruned tool results are not a compaction');
 });
 
 // ---- quiet compaction ----

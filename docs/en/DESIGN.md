@@ -69,11 +69,12 @@ Rules that must hold:
 4. **Every request exits with exactly one terminal line.** So does every COMPACT verdict: `quiet-<outcome>`.
 5. **Torn-down contexts are `abandoned`, not `failed`,** and are not retried.
 6. **New activity voids a verdict.** Each quiet run is one object; a pre-step or a `running` status drops it and aborts the request. The run is checked again after the answer and before each compaction attempt.
-7. **A retry does not ask again.** Both paths share one retry loop (`maxRetries`, `retryDelayMs`).
+7. **A retry does not ask again.** Both paths share one retry loop (`maxRetries`, `retryDelayMs`). `busy` from a turn that started meanwhile is not a failure: a queued request goes back to waiting for idle, a quiet run ends.
 8. **After WAIT or an unclear answer** the question waits for 10k more tokens. After an error it may be asked at the next quiet moment. Falling below a line clears its state, which also covers the host's own compaction and `/compact`.
 9. **A quiet compaction submits nothing.** Only `compact_now` continues by itself, and not when a real user message arrived after it was queued.
-10. **Stale rule.** More than 3 other tool calls after `compact_now` drop the request; the next step says so.
-11. **Subagents and non-interactive sessions.** `origin === 'subagent'` or `delegationDepth > 0` is denied. Headless and SDK hosts get neither the question nor the steer line. ACP hosts get both, whether a person or a program drives them: `dsh-acp` settles a prompt only when the agent, its maintenance work and any turn woken behind it are done (`AcpSession.settleAfterQuiescence`), so the compaction and the continuation belong to the same prompt. A compaction that needs a retry is the exception: the prompt is answered during the retry delay, and the continuation runs after it.
+10. **Never twice.** A `compaction/summary` event after queueing means another compaction won: the request ends as `preempted` and still continues. A smaller context alone does not count, because the host also prunes tool results.
+11. **Stale rule.** More than 3 other tool calls after `compact_now` drop the request; the next step says so.
+12. **Subagents and non-interactive sessions.** `origin === 'subagent'` or `delegationDepth > 0` is denied. Headless and SDK hosts get neither the question nor the steer line. ACP hosts get both, whether a person or a program drives them: `dsh-acp` settles a prompt only when the agent, its maintenance work and any turn woken behind it are done (`AcpSession.settleAfterQuiescence`), so the compaction and the continuation belong to the same prompt. A compaction that needs a retry is the exception: the prompt is answered during the retry delay, and the continuation runs after it.
 
 ## 4. The lines
 
@@ -142,11 +143,11 @@ Handoff filenames are the ISO time with dashes plus a slug of `node` (`[a-z0-9-]
 | `denied: only the main session compacts …` | called from a subagent |
 | `a compaction is already scheduled (node …)` | duplicate call; the queued request stays |
 
-`log.jsonl` `result` values: `queued`, `done`, `p-sample`, `continued`, `stale`, `steer`, `judge:compact|wait|unclear|failed|void`, `quiet-done`, `quiet-superseded`, `quiet-<outcome>`, `retry:<code>`, `skipped:no-range`, `denied:<reason>`, `failed:<code>`, `waiting:agent-busy`, `abandoned:context-disposed|agent-busy|no-engine`. Fields: `docs/en/LOG-FORMAT.md`.
+`log.jsonl` `result` values: `queued`, `done`, `preempted`, `p-sample`, `continued`, `resumed`, `stale`, `steer`, `judge:compact|wait|unclear|failed|void`, `quiet-done`, `quiet-superseded`, `quiet-<outcome>`, `retry:<code>`, `skipped:no-range`, `denied:<reason>`, `failed:<code>`, `waiting:agent-busy`, `abandoned:context-disposed|agent-busy|no-engine`. Fields: `docs/en/LOG-FORMAT.md`.
 
 ## 9. Testing strategy
 
-`tests/loader.mjs` points `@deepseek-ai/dsh-tools` and `@deepseek-ai/dsh-llm` at stubs, so the real plugin entry runs on plain Node. Loader resolution, idle timing, the inbox and prefix equality only show on a real host: run `dsh` with an isolated `DSH_HOME`, a profile of `dsh-base` + this bundle + a small driver plugin that creates an agent (the headless profile counts as non-interactive), and `DEEPSEEK_BASE_URL` pointing at a local mock that speaks Messages SSE.
+`tests/loader.mjs` points `@deepseek-ai/dsh-tools` and `@deepseek-ai/dsh-llm` at stubs, so the real plugin entry runs on plain Node. Loader resolution, idle timing, the inbox and prefix equality only show on a real host. `npm run test:e2e` runs the installed `dsh` with an isolated `DSH_HOME`, a profile of `dsh-base` + this bundle + a small driver plugin that creates an agent (the headless profile counts as non-interactive), and a scripted local model. Cases: root engine, preset engine, quiet compaction, failed compaction, user turn during a retry.
 
 ## 10. Removed in 0.3.0
 

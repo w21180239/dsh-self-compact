@@ -1,0 +1,27 @@
+# Minimal preset-host composition mirroring dsh-tui: the root compaction row is
+# off and each agent preset mounts its own compaction engine in an isolated group.
+- id: compaction-basic
+  disabled: true
+- id: command-compact
+  disabled: true
+- id: agent-preset-registry
+  disabled: false
+  config:
+    default: standard
+- insert:
+    - id: preset-standard
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: standard
+        plugins:
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'

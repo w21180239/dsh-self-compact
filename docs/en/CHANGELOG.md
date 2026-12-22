@@ -2,6 +2,21 @@
 
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.3.3] — 2026-12-23
+
+### Fixed
+
+- A user turn that starts while a queued `compact_now` is retrying no longer uses up the retries
+  and ends in `failed:busy`. The request logs `waiting:agent-busy` and compacts when that turn ends.
+- When the host's automatic compaction or `/compact` lands first, a queued `compact_now` no longer
+  summarizes the summary. It ends as `preempted` and work resumes from the handoff.
+- Quoted lines (`> ...`) no longer count when the chat language is detected.
+
+### Added
+
+- `npm run test:e2e`: five scenarios in the installed `dsh` with an isolated `DSH_HOME` and a
+  scripted model; no API key.
+
 ## [0.3.2] — 2026-12-22
 
 ### Fixed

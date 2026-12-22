@@ -6,6 +6,7 @@ Thanks for looking at this. The plugin is small on purpose: one tool, one privat
 
 ```sh
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
+npm run test:e2e     # five scenarios in the installed dsh, scripted model, about a minute
 ```
 
 Every change that touches `lib/` needs a test that fails without it. The suite runs on plain Node 22+ — no Harness install, no network — because `tests/loader.mjs` redirects the two host imports to stubs. If your change needs another host seam, extend the fake host in `tests/logic.test.mjs` rather than adding a dependency.

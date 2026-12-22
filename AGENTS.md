@@ -12,8 +12,9 @@ It does **not** own `ctx.compaction`. Never add code that disables the `compacti
 
 | Command | Purpose |
 |---|---|
-| `npm test` | 45 offline tests; the only gate that must pass before any change is claimed done |
+| `npm test` | 47 offline tests; the only gate that must pass before any change is claimed done |
 | `node --import ./tests/register.mjs --test tests/logic.test.mjs` | same thing, explicit loader |
+| `npm run test:e2e` | five live scenarios in the installed `dsh`, scripted model, about a minute; `-- <name>` runs one |
 | `dsh --profile <p> --dump-config` | confirm the bundle row composes |
 
 There is no build step and no linter. Do not add one: the package must stay installable as plain ESM.
@@ -60,4 +61,4 @@ Import only from these, and declare each one as an optional peer dependency in `
 
 - `npm test` green, and the new behaviour has a test that fails without the change.
 - If behaviour changed: `README.md`, `README.zh-cn.md`, both `DESIGN.md` files, `docs/en/CHANGELOG.md`, and `docs/en/LOG-FORMAT.md` if a record changed.
-- Live verification (isolated `DSH_HOME`, driver plugin, local mock model; `docs/en/DESIGN.md` §9) for anything touching lifecycle, loader resolution or idle timing. Offline tests cannot see those classes of bug.
+- Live verification (`npm run test:e2e`; `docs/en/DESIGN.md` §9) for anything touching lifecycle, loader resolution or idle timing. Offline tests cannot see those classes of bug.
