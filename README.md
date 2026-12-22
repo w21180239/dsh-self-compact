@@ -39,7 +39,9 @@ compact_now(handoff) ► handoff file ► turn ends ► compactNow() ► work re
 
 **In a long turn** the steer line repeats after each 5% of growth (of the host's own compaction limit). The model judges the moment. `compact_now` is refused below P + 35k, unless you asked for the compaction.
 
-Subagents are denied and get no lines. Headless and SDK sessions have `compact_now` but neither the question nor the steer line: ending the turn there can end the run. ACP sessions (`dsh-acp-app`: Orca, editors, automation clients) get both. The ACP bridge answers a prompt only after the compaction and the resumed work are finished, so a client that closes on the reply loses nothing.
+Subagents are denied and get no lines. Headless and SDK sessions have `compact_now` but neither the question nor the steer line: ending the turn there can end the run. ACP sessions (`dsh-acp-app`: Orca, editors, automation clients) get both. The ACP bridge answers a prompt only after the compaction and the resumed work are finished, so a client that closes on the reply loses nothing. The exception is a compaction whose first attempt fails: the reply comes then, and the retry and the resumed work follow it.
+
+If `compact_now` fails for good, the context is unchanged and the model is told to go on with its next step.
 
 ## Requirements
 
@@ -211,7 +213,7 @@ then restart. Nothing else is touched; delete `~/.dsh/self-compact/` to drop the
 npm test     # node --import ./tests/register.mjs --test tests/logic.test.mjs
 ```
 
-The 44 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs).
+The 45 offline tests drive the real plugin entry against a fake host (`tests/loader.mjs` points the two host imports at stubs).
 
 0.3.0 was also run against the real host (`0.2.2-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`) with an isolated `DSH_HOME` and a local mock model server: COMPACT compacts and submits no prompt, WAIT does not compact, the question reuses the main request's exact prefix, and neither it nor the answer is in the session log. 0.3.1 was run the same way through the ACP app on `0.3.0-rc.4`, where the steer line also leads to `compact_now` and the prompt is answered after the resumed work.
 

@@ -2,6 +2,15 @@
 
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.3.2] — 2026-12-22
+
+### Fixed
+
+- A `compact_now` that fails for good, or finds nothing to compact, no longer leaves the task
+  stopped: the model gets its next step back with the context intact. Not when you sent a newer
+  message, the context was torn down, or `continuation` is off. Log record `resumed`.
+- Docs: when the first attempt fails, the ACP bridge answers the prompt before the retry.
+
 ## [0.3.1] — 2026-12-22
 
 ### Fixed

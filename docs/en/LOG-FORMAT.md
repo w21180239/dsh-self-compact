@@ -12,6 +12,7 @@ Every record carries `ts` (ISO 8601) and `session` (session id). Records about a
 | `done` | compaction returned a result | `beforePct`, `afterPct`, `dropped` (`result.shadowedTokenCount`), `durationMs`, `langSource` |
 | `p-sample` | the post-compact size was measured after a compaction | `pSample` (tokens the next request carries), `p` (the project estimate after folding it in) |
 | `continued` | the continuation prompt was submitted | — |
+| `resumed` | `compact_now` ended in `failed:*` or `skipped:*` and the next step was handed straight back | — |
 | `stale` | more than 3 tool calls followed a queued request before the turn ended | — |
 | `steer` | the steer line was shown to the model | `pct` |
 | `judge:compact`, `judge:wait` | the private question was answered | `pct`, `reason` (200 characters max), `cacheRead`, `input`, `output` (tokens, when the provider reports usage) |

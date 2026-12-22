@@ -448,7 +448,8 @@ test('a null compaction result is skipped, a throwing one retried then failed', 
   await skip.tool().execute({ node: 'node', next_step: 'step' }, execOf(a));
   a.status = 'idle';
   await settle();
-  assert.equal(readLog(skipDir).at(-1).result, 'skipped:no-range');
+  assert.deepEqual(readLog(skipDir).slice(-2).map((e) => e.result), ['skipped:no-range', 'resumed']);
+  assert.equal(a.followups.length, 1);
 
   const failDir = tmp('fail');
   let attempts = 0;
@@ -465,7 +466,26 @@ test('a null compaction result is skipped, a throwing one retried then failed', 
   b.status = 'idle';
   await settle(80);
   assert.equal(attempts, 2);
-  assert.equal(readLog(failDir).at(-1).result, 'failed:busy');
+  assert.deepEqual(readLog(failDir).slice(-2).map((e) => e.result), ['failed:busy', 'resumed']);
+  assert.equal(b.followups.length, 1, 'the task goes on without the compaction');
+  assert.match(b.followups[0].content[0].text, /did not run \(agent is busy\)[\s\S]*Next step: step$/);
+});
+
+test('a failed compaction resumes nothing once the user spoke, the context is gone, or continuation is off', async () => {
+  const run = async (id, { message = 'boom', events, config } = {}) => {
+    const dir = tmp(id);
+    const host = fakeHost({ used: 600_000, compact: async () => { throw new Error(message); } });
+    apply(host.ctx, { ...FAST, ...config, dataDir: dir });
+    const agent = fakeAgent({ id, ...(events ? { events } : {}) });
+    await host.tool().execute({ node: 'node', next_step: 'step' }, execOf(agent));
+    agent.status = 'idle';
+    await settle(80);
+    assert.equal(agent.followups.length, 0, id);
+    return readLog(dir).at(-1).result;
+  };
+  assert.equal(await run('fail-user', { events: [userEvent('new ask', Date.now() + 60_000)] }), 'failed:Error');
+  assert.equal(await run('fail-disposed', { message: 'inactive context' }), 'abandoned:context-disposed');
+  assert.equal(await run('fail-no-continuation', { config: { continuation: false } }), 'failed:Error');
 });
 
 test('the engine is found in the preset group, the agent context, or behind the inject guard', async () => {

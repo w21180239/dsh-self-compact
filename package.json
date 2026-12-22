@@ -1,6 +1,6 @@
 {
   "name": "dsh-self-compact",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Model-judged compaction for DeepSeek Harness: a quiet session asks the model in private and compacts without a prompt; in a long turn the model calls compact_now and work resumes by itself.",
   "type": "module",
   "main": "lib/index.js",
