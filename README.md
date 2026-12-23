@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **This repository is no longer maintained.** It is now part of [CompactWise](https://github.com/w21180239/compact-wise), one plugin for Claude Code, DeepSeek Harness and Pi. See the [migration guide](https://github.com/w21180239/compact-wise/blob/main/docs/en/MIGRATION.md).
+
 # dsh-self-compact
 
 **A DeepSeek Harness plugin that compacts a long session at a good moment. When the session is quiet it asks the model in private and compacts without a prompt; in a long turn the model calls `compact_now`, and work resumes by itself.**

@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **本仓库已停止维护。** 它已并入 [CompactWise](https://github.com/w21180239/compact-wise)，一个插件支持 Claude Code、DeepSeek Harness 和 Pi。迁移步骤见[迁移指南](https://github.com/w21180239/compact-wise/blob/main/docs/zh-cn/MIGRATION.md)。
+
 # dsh-self-compact
 
 **在合适的时机压缩长会话的 DeepSeek Harness 插件。会话安静时私下问模型，同意就直接压，不插入任何提示；长回合里由模型调用 `compact_now`，压完自动接着做。**
